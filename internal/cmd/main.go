@@ -115,6 +115,14 @@ func applyWindowView(mode string) {
 	persistWindowSizes()
 }
 
+// runHeadless 报告本次调用走 CLI 路径还是启动桌面 GUI。
+//
+// 除了显式 -cli 外，-connect 也蕴含 headless：连接参数没有 GUI 分支可走，
+// 落到 GUI 等于把用户在终端里敲的命令静默丢掉。
+func runHeadless(cliFlag bool, connectGW string) bool {
+	return cliFlag || connectGW != ""
+}
+
 func init() {
 	attachConsole()
 }
@@ -131,7 +139,7 @@ func mustReadIcon(fsys fs.FS, name string) []byte {
 
 func main() {
 	// Command-line flags
-	cliMode := flag.Bool("cli", false, "Run in CLI/headless mode without desktop GUI")
+	cliMode := flag.Bool("cli", false, "Run in CLI/headless mode without desktop GUI (implied by -connect)")
 	dumpPasswords := flag.Bool("dump-passwords", false, "Print all decrypted usernames and passwords from V5VPN settings")
 	connectGW := flag.String("connect", "", "Connect to gateway by name or IP in CLI mode")
 	userFlag := flag.String("user", "", "Username for CLI connection (defaults to remembered user)")
@@ -150,6 +158,12 @@ func main() {
 	importCertFlag := flag.String("import-cert", "", "Import a .p12/.pfx file into the local certificate store and exit")
 	certAliasFlag := flag.String("cert-alias", "", "Display alias used with -import-cert")
 	flag.Parse()
+
+	// -connect 蕴含 CLI 模式。连接类参数只有 CLI 分支会读取：漏写 -cli 时
+	// 它们会被静默丢弃并直接启动 GUI——用户在终端里敲连接命令却弹出图形
+	// 界面，就是这条路径。-connect 本身已是明确的连接意图，无需 -cli 重复
+	// 声明（TestConnectFlagImpliesHeadless 守卫）。
+	headless := runHeadless(*cliMode, *connectGW)
 
 	// Resolve the per-user data directory BEFORE anything loads setting.xml.
 	// NewVPNService calls config.LoadSettingXML("") in its constructor, so
@@ -184,7 +198,7 @@ func main() {
 
 	vpnService := service.NewVPNService(func(msg string) {
 		// Log handler for CLI output
-		if *cliMode {
+		if headless {
 			fmt.Println(msg)
 		}
 	})
@@ -200,8 +214,8 @@ func main() {
 		return
 	}
 
-	// CLI Connect Mode
-	if *cliMode && *connectGW != "" {
+	// CLI Connect Mode（-connect 或显式 -cli 触发）
+	if *connectGW != "" {
 		if *certFlag != "" {
 			runCLIConnectWithCert(vpnService, *connectGW, *certFlag, *certPwdFlag, *certTypeFlag, *userFlag, *pwdFlag, *verifyCodeFlag, *pwdCertFlag)
 			return
@@ -211,7 +225,7 @@ func main() {
 	}
 
 	// If CLI flag specified with -list
-	if *cliMode {
+	if headless {
 		runCLIList(vpnService)
 		return
 	}

@@ -157,6 +157,8 @@ NAS / 外网一律直连，断开即还原）。设计取舍与安全边界见
 .\v5vpn-rea.exe -cli -connect "<gateway-name>" -user "<username>" -pwd "<password>"
 ```
 
+> `-connect` 本身蕴含 CLI 模式，漏写 `-cli` 也能正确直连，不会弹出图形界面。
+
 口令过期时带上新密码：
 
 ```bash

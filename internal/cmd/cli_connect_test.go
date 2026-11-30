@@ -41,6 +41,21 @@ func (f *fakeCLIConnector) Logout() (bool, error) {
 	return true, nil
 }
 
+func TestConnectFlagImpliesHeadless(t *testing.T) {
+	// 漏写 -cli 时 -connect 不能静默掉进 GUI 分支：用户在终端里敲连接
+	// 命令，弹出来的却是桌面窗口。
+	if !runHeadless(false, "gw") {
+		t.Fatal("-connect without -cli must stay on the CLI path, not launch the GUI")
+	}
+	// 无任何动作参数时保持 GUI 启动。
+	if runHeadless(false, "") {
+		t.Fatal("no flags must keep the GUI startup path")
+	}
+	if !runHeadless(true, "") {
+		t.Fatal("-cli alone stays headless (gateway listing)")
+	}
+}
+
 func TestConnectWithOptionalPasswordChange(t *testing.T) {
 	expired := &protocol.AuthError{Kind: protocol.AuthKindPasswordExpired, Code: "0x100"}
 	badCredentials := &protocol.AuthError{Kind: protocol.AuthKindBadCredentials, Code: "0x101"}
