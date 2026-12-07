@@ -40,7 +40,8 @@ func newTestRouter(t *testing.T) (http.Handler, *service.VPNService, *service.AT
 	t.Setenv("HOME", t.TempDir())
 	v5 := service.NewVPNService(nil)
 	at := service.NewATrustService(v5)
-	return newAPIRouter(testUIFS(), v5, at), v5, at
+	uv := service.NewUniVPNService(v5)
+	return newAPIRouter(testUIFS(), v5, at, uv), v5, at
 }
 
 func postJSON(t *testing.T, h http.Handler, path, body string) *httptest.ResponseRecorder {
@@ -196,7 +197,7 @@ func TestWrongBackendGuard(t *testing.T) {
 		t.Fatalf("保存网关失败: %v", err)
 	}
 
-	h := newAPIRouter(testUIFS(), v5, at)
+	h := newAPIRouter(testUIFS(), v5, at, service.NewUniVPNService(v5))
 
 	// aTrust 网关打到 V5VPN 端点：必须是 409，且不能真的发起连接。
 	rec := postJSON(t, h, "/api/login", `{"gwId":"gw-at","username":"u","password":"p"}`)
@@ -226,7 +227,7 @@ func TestWrongBackendGuardReverse(t *testing.T) {
 		t.Fatalf("保存网关失败: %v", err)
 	}
 
-	h := newAPIRouter(testUIFS(), v5, at)
+	h := newAPIRouter(testUIFS(), v5, at, service.NewUniVPNService(v5))
 
 	rec := postJSON(t, h, "/api/atrust/login", `{"gwId":"gw-v5","username":"u","password":"p"}`)
 	if rec.Code != http.StatusConflict {
@@ -260,7 +261,7 @@ func TestSMSRoutesGuardAndShape(t *testing.T) {
 		t.Fatalf("保存网关失败: %v", err)
 	}
 
-	h := newAPIRouter(testUIFS(), v5, at)
+	h := newAPIRouter(testUIFS(), v5, at, service.NewUniVPNService(v5))
 
 	// 协议守卫：aTrust 网关不能走 V5VPN 的短信端点。
 	for _, path := range []string{"/api/sms-send", "/api/sms-login"} {
@@ -317,7 +318,7 @@ func TestCertFactorRouteGuardAndShape(t *testing.T) {
 		t.Fatalf("保存网关失败: %v", err)
 	}
 
-	h := newAPIRouter(testUIFS(), v5, at)
+	h := newAPIRouter(testUIFS(), v5, at, service.NewUniVPNService(v5))
 
 	// 协议守卫：aTrust 网关不能走 V5VPN 的证书因子端点。
 	rec := postJSON(t, h, "/api/cert-factor", `{"gwId":"gw-at","certId":"c1"}`)
@@ -362,7 +363,7 @@ func TestTokenRouteGuardAndShape(t *testing.T) {
 		t.Fatalf("保存网关失败: %v", err)
 	}
 
-	h := newAPIRouter(testUIFS(), v5, at)
+	h := newAPIRouter(testUIFS(), v5, at, service.NewUniVPNService(v5))
 
 	// 协议守卫：aTrust 网关不能走 V5VPN 的令牌端点。
 	rec := postJSON(t, h, "/api/token-login", `{"gwId":"gw-at","code":"123456"}`)
@@ -468,7 +469,7 @@ func TestRootRedirectsToProtocolUI(t *testing.T) {
 	t.Setenv("HOME", t.TempDir())
 	v5 := service.NewVPNService(nil)
 	at := service.NewATrustService(v5)
-	h := newAPIRouter(testUIFS(), v5, at)
+	h := newAPIRouter(testUIFS(), v5, at, service.NewUniVPNService(v5))
 
 	if err := v5.SaveGateway(config.GatewayProfile{
 		ID: "gw-v5", Name: "老网关", IP: "192.0.2.10", Port: 443,

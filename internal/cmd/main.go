@@ -222,12 +222,13 @@ func main() {
 		serverPort = *httpPort
 	}
 
-	// aTrust 后端与 V5VPN 并列。它借用 VPNService 的配置与日志
-	// （ATrustHost 接口），但连接状态完全独立。
+	// aTrust / UniVPN 后端与 V5VPN 并列。它们借用 VPNService 的配置
+	// 与日志（各自的 Host 接口），但连接状态完全独立。
 	atrustService := service.NewATrustService(vpnService)
-	svcPair := &backends{v5vpn: vpnService, atrust: atrustService}
+	univpnService := service.NewUniVPNService(vpnService)
+	svcPair := &backends{v5vpn: vpnService, atrust: atrustService, univpn: univpnService}
 
-	actualPort := startHTTPServer(serverPort, uiFS, vpnService, atrustService)
+	actualPort := startHTTPServer(serverPort, uiFS, vpnService, atrustService, univpnService)
 	// PAC 必须能被系统浏览器访问，地址基于实际监听端口生成。
 	vpnService.SetLocalPort(actualPort)
 
@@ -246,6 +247,7 @@ func main() {
 	mygo.BindAs("VPNService", vpnService)
 	// 名字必须与 VPNService 不同：mygo 按服务名注册，同名会 panic。
 	mygo.BindAs("ATrustService", atrustService)
+	mygo.BindAs("UniVPNService", univpnService)
 	mygo.SetFrontend(uiFS)
 
 	mygo.App.WhenReady(func() {
@@ -329,18 +331,22 @@ func main() {
 
 		// Function to update tray menu with real-time connection status.
 		//
-		// 两个后端都要看：只看 V5VPN 会让 aTrust 已连接时托盘显示"未连接"，
-		// 并且菜单里会给出"登录 VPN"而不是"断开 VPN"。
+		// 所有后端都要看：只看 V5VPN 会让 aTrust / UniVPN 已连接时托盘
+		// 显示"未连接"，并且菜单里会给出"登录 VPN"而不是"断开 VPN"。
 		updateTray := func() {
 			v5st := vpnService.GetStatus()
 			v5Status, _ := v5st["status"].(string)
 			atst := atrustService.GetStatus()
 			atStatus, _ := atst["status"].(string)
+			uvst := univpnService.GetStatus()
+			uvStatus, _ := uvst["status"].(string)
 
 			v5Conn := v5Status == "Connected"
 			atConn := atStatus == "Connected"
+			uvConn := uvStatus == "Connected"
 			v5Busy := v5Status == "Connecting"
 			atBusy := atStatus == "Connecting"
+			uvBusy := uvStatus == "Connecting"
 
 			var statusLabel string
 			var isConn bool
@@ -361,7 +367,13 @@ func main() {
 				isConn = true
 				tray.SetToolTip(fmt.Sprintf("V5VPN - 已连接 [%s · aTrust]", gwName))
 				_ = tray.SetIcon(trayIconConnected, false)
-			case v5Busy || atBusy:
+			case uvConn:
+				gwName, _ := uvst["lastUseGateway"].(string)
+				statusLabel = fmt.Sprintf("状态: 已连接 [%s · UniVPN]", gwName)
+				isConn = true
+				tray.SetToolTip(fmt.Sprintf("V5VPN - 已连接 [%s · UniVPN]", gwName))
+				_ = tray.SetIcon(trayIconConnected, false)
+			case v5Busy || atBusy || uvBusy:
 				statusLabel = "状态: 正在连接..."
 				tray.SetToolTip("V5VPN - 正在连接...")
 				_ = tray.SetIcon(trayIconDisconnected, false)
@@ -439,7 +451,7 @@ func main() {
 				menuItems = append(menuItems, &mygo.MenuItem{
 					Label: "断开 VPN",
 					Click: func(item *mygo.MenuItem, w *mygo.Window) {
-						// 只断开有会话的那一个（可能是 V5VPN，也可能是 aTrust）。
+						// 只断开有会话的那一个（可能是 V5VPN、aTrust 或 UniVPN）。
 						go svcPair.logoutActive()
 					},
 				})
@@ -522,10 +534,11 @@ func main() {
 
 // startHTTPServer starts the local REST and asset server.
 //
-// atrustSvc 单独传入而不是塞进 VPNService：两条后端在 service 层就是
-// 并列的独立类型，捆绑会让"改 aTrust 不会碰到 V5VPN"这条边界失效。
-func startHTTPServer(port int, uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service.ATrustService) int {
-	mux := newAPIRouter(uiFS, vpnService, atrustSvc)
+// atrustSvc / univpnSvc 单独传入而不是塞进 VPNService：各条后端在
+// service 层就是并列的独立类型，捆绑会让"改 aTrust 不会碰到 V5VPN"
+// 这条边界失效。
+func startHTTPServer(port int, uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service.ATrustService, univpnSvc *service.UniVPNService) int {
+	mux := newAPIRouter(uiFS, vpnService, atrustSvc, univpnSvc)
 
 	ln, err := net.Listen("tcp", fmt.Sprintf("127.0.0.1:%d", port))
 	if err != nil {
@@ -550,8 +563,11 @@ func startHTTPServer(port int, uiFS fs.FS, vpnService *service.VPNService, atrus
 // 单独抽出来是为了可测：路由表里最容易出错的是"请求被送到了错误的
 // 后端"这种接线错误，而不是任何单个 handler 的逻辑。能在不启监听、
 // 不建窗口的前提下用 httptest 打进来，这类错误才能被测试覆盖。
-func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service.ATrustService) *http.ServeMux {
+func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service.ATrustService, univpnSvc *service.UniVPNService) *http.ServeMux {
 	mux := http.NewServeMux()
+	// 三个后端齐全的引用，供 /api/status、/api/logout 这类共用端点
+	// 做"谁在活动"的判断。
+	allBackends := &backends{v5vpn: vpnService, atrust: atrustSvc, univpn: univpnSvc}
 
 	// API Routes
 	mux.HandleFunc("/api/config", func(w http.ResponseWriter, r *http.Request) {
@@ -573,14 +589,14 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 		st := vpnService.GetStatus()
 		st["appVersion"] = AppVersion
 
-		// 两个后端都有会话时，UI 需要知道该渲染哪一份资源表。
+		// 所有后端都有会话时，UI 需要知道该渲染哪一份视图。
 		// 这里把"当前激活的后端"一并给出：V5VPN 优先（老用户的主路径），
-		// 它没有会话时才看 aTrust。与 /api/logout 的判定保持一致。
+		// 它没有会话时才看 aTrust / UniVPN。与 /api/logout 的判定保持一致。
 		//
-		// 注意不能简单地用 aTrust 状态覆盖 status：V5VPN 的
+		// 注意不能简单地用其它后端状态覆盖 status：V5VPN 的
 		// statusDetail / resourceError 与 aTrust 语义不同，
 		// 混在一起会让界面把两种失败原因显示成同一条。
-		active := (&backends{v5vpn: vpnService, atrust: atrustSvc}).active()
+		active := allBackends.active()
 		st["activeBackend"] = active
 		if active == "atrust" {
 			at := atrustSvc.GetStatus()
@@ -588,6 +604,13 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 				st[k] = v
 			}
 			// appVersion 必须保留，前端用它显示版本号。
+			st["appVersion"] = AppVersion
+		}
+		if active == "univpn" {
+			uv := univpnSvc.GetStatus()
+			for k, v := range uv {
+				st[k] = v
+			}
 			st["appVersion"] = AppVersion
 		}
 		_ = json.NewEncoder(w).Encode(st)
@@ -690,8 +713,8 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 		// 连接发出去——对端是 aTrust 网关，于是拿到一个语焉不详的
 		// "未下发有效会话ID"，同时把 V5VPN 后端的状态改成 Error。
 		// 界面看到的是"V5VPN 认证失败"，而实际原因只是选错了后端。
-		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && gw.IsATrust() {
-			writeATrustRoutingError(w, gw.Name, config.ProtocolATrust)
+		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && (gw.IsATrust() || gw.IsUniVPN()) {
+			writeRoutingError(w, gw.Name, gw.EffectiveProtocol())
 			return
 		}
 
@@ -773,8 +796,8 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 		}
 		// Same protocol guard as /api/login and /api/login-pwd-cert: without it a
 		// certificate login speaks V5VPN mutual TLS to an aTrust gateway.
-		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && gw.IsATrust() {
-			writeATrustRoutingError(w, gw.Name, config.ProtocolATrust)
+		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && (gw.IsATrust() || gw.IsUniVPN()) {
+			writeRoutingError(w, gw.Name, gw.EffectiveProtocol())
 			return
 		}
 		res, err := vpnService.LoginWithCert(req.GWID, req.Source, req.CertID, req.VerifyCode, req.Auto)
@@ -805,8 +828,8 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && gw.IsATrust() {
-			writeATrustRoutingError(w, gw.Name, config.ProtocolATrust)
+		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && (gw.IsATrust() || gw.IsUniVPN()) {
+			writeRoutingError(w, gw.Name, gw.EffectiveProtocol())
 			return
 		}
 		res, err := vpnService.LoginWithPasswordAndCert(req.GWID, req.Username, req.Password, req.VerifyCode, req.Source, req.CertID, req.Remember, req.Auto)
@@ -895,8 +918,8 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && gw.IsATrust() {
-			writeATrustRoutingError(w, gw.Name, config.ProtocolATrust)
+		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && (gw.IsATrust() || gw.IsUniVPN()) {
+			writeRoutingError(w, gw.Name, gw.EffectiveProtocol())
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
@@ -928,8 +951,8 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && gw.IsATrust() {
-			writeATrustRoutingError(w, gw.Name, config.ProtocolATrust)
+		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && (gw.IsATrust() || gw.IsUniVPN()) {
+			writeRoutingError(w, gw.Name, gw.EffectiveProtocol())
 			return
 		}
 		res, err := vpnService.LoginWithSMSCode(req.GWID, req.Code)
@@ -951,8 +974,8 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && gw.IsATrust() {
-			writeATrustRoutingError(w, gw.Name, config.ProtocolATrust)
+		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && (gw.IsATrust() || gw.IsUniVPN()) {
+			writeRoutingError(w, gw.Name, gw.EffectiveProtocol())
 			return
 		}
 		res, err := vpnService.LoginWithToken(req.GWID, req.Code)
@@ -977,8 +1000,8 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 			http.Error(w, err.Error(), http.StatusBadRequest)
 			return
 		}
-		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && gw.IsATrust() {
-			writeATrustRoutingError(w, gw.Name, config.ProtocolATrust)
+		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && (gw.IsATrust() || gw.IsUniVPN()) {
+			writeRoutingError(w, gw.Name, gw.EffectiveProtocol())
 			return
 		}
 		res, err := vpnService.SubmitCertFactor(req.GWID, req.Source, req.CertID, req.Verifycode)
@@ -987,12 +1010,12 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 
 	mux.HandleFunc("/api/logout", func(w http.ResponseWriter, r *http.Request) {
 		// 共用入口：UI 的断开按钮不区分协议。按"谁在活动"决定断开谁，
-		// 否则 aTrust 连接时点断开会去登出 V5VPN（一个空会话）而毫无效果。
+		// 否则 aTrust / UniVPN 连接时点断开会去登出 V5VPN（一个空会话）
+		// 而毫无效果。
 		//
-		// 两个后端同时活动是不正常状态（登录时会拆旧会话），但真发生时
+		// 多个后端同时活动是不正常状态（登录时会拆旧会话），但真发生时
 		// 全部断开比留下一个孤儿会话好。
-		state := &backends{v5vpn: vpnService, atrust: atrustSvc}
-		state.logoutActive()
+		allBackends.logoutActive()
 
 		w.Header().Set("Content-Type", "application/json")
 		_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
@@ -1097,7 +1120,7 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 		// ATrustService.Login 内部也有同样的检查（防止直接调用绕过），
 		// 这里提前拦是为了给出统一的 409 + wrong_backend 形状。
 		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && !gw.IsATrust() {
-			writeATrustRoutingError(w, gw.Name, gw.EffectiveProtocol())
+			writeRoutingError(w, gw.Name, gw.EffectiveProtocol())
 			return
 		}
 
@@ -1111,7 +1134,7 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 		st["appVersion"] = AppVersion
 		// activeBackend 与 /api/status 保持同一语义，前端可以用同一段
 		// 轮询代码处理两种响应。
-		st["activeBackend"] = (&backends{v5vpn: vpnService, atrust: atrustSvc}).active()
+		st["activeBackend"] = allBackends.active()
 		_ = json.NewEncoder(w).Encode(st)
 	})
 
@@ -1140,9 +1163,97 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 		_ = json.NewEncoder(w).Encode(res)
 	})
 
-	// Static UI assets. 两套界面各自在 /v5vpn/ 与 /atrust/ 下（uiFS 以
-	// ui/ 目录为根，子目录直接对应根路径），根目录没有 index.html ——
-	// 直接交给 FileServer 会把 uiFS 列成目录清单。
+	// ---------- UniVPN 后端 ----------
+	//
+	// 与 /api/*（V5VPN）、/api/atrust/* 完全并列、互不复用。前端按
+	// gateway.protocol 选择打到哪一组 endpoint；三条链路共享的只有
+	// setting.xml 里的网关表。交互式挑战（短信验码 / 口令过期改密）
+	// 以非错误的 status 值返回（SMSPending / PasswordExpired），
+	// 挑战会话保存在 UniVPNService 内部。
+	mux.HandleFunc("/api/univpn/login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			GWID     string `json:"gwId"`
+			Username string `json:"username"`
+			Password string `json:"password"`
+			Remember bool   `json:"remember"`
+			Auto     bool   `json:"auto"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+
+		// 反向守卫：UniVPN 端点只服务 UniVPN 网关（理由同 aTrust 端点）。
+		if gw := vpnService.GetConfig().FindGateway(req.GWID); gw != nil && !gw.IsUniVPN() {
+			writeRoutingError(w, gw.Name, gw.EffectiveProtocol())
+			return
+		}
+
+		res, err := univpnSvc.Login(req.GWID, req.Username, req.Password, req.Remember, req.Auto)
+		writeUniVPNResult(w, res, err)
+	})
+
+	// /api/univpn/sms-login 提交短信动态验证码，续接 MOREAUTH 挑战。
+	mux.HandleFunc("/api/univpn/sms-login", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			Code string `json:"code"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := univpnSvc.LoginWithSMSCode(req.Code)
+		writeUniVPNResult(w, res, err)
+	})
+
+	// /api/univpn/change-password 续接口令过期流程：改密成功后服务端
+	// 自动用新口令重登，应答与登录成功同形。
+	mux.HandleFunc("/api/univpn/change-password", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		var req struct {
+			OldPassword string `json:"oldPassword"`
+			NewPassword string `json:"newPassword"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		}
+		res, err := univpnSvc.ChangePassword(req.OldPassword, req.NewPassword)
+		writeUniVPNResult(w, res, err)
+	})
+
+	mux.HandleFunc("/api/univpn/status", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		st := univpnSvc.GetStatus()
+		st["appVersion"] = AppVersion
+		st["activeBackend"] = allBackends.active()
+		_ = json.NewEncoder(w).Encode(st)
+	})
+
+	mux.HandleFunc("/api/univpn/logout", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if _, err := univpnSvc.Logout(); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]bool{"success": true})
+	})
+
+	// Static UI assets. 三套界面各自在 /v5vpn/、/atrust/、/univpn/ 下
+	// （uiFS 以 ui/ 目录为根，子目录直接对应根路径），根目录没有
+	// index.html —— 直接交给 FileServer 会把 uiFS 列成目录清单。
 	// 根路径（和旧书签里的 /index.html）按上次使用的网关协议重定向到对应
 	// 界面；其余路径原样交给 FileServer。
 	fileServer := http.FileServer(http.FS(uiFS))
@@ -1231,11 +1342,11 @@ func writeLoginResult(w http.ResponseWriter, res map[string]any, err error) {
 	_ = json.NewEncoder(w).Encode(res)
 }
 
-// writeATrustRoutingError 报告"这个网关不属于当前端点"。
+// writeRoutingError 报告"这个网关不属于当前端点"。
 //
 // 用 409 Conflict 而不是 400：请求本身没问题，是它指向的资源
 // （网关）与这个端点不匹配。
-func writeATrustRoutingError(w http.ResponseWriter, gwName, protocol string) {
+func writeRoutingError(w http.ResponseWriter, gwName, protocol string) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusConflict)
 	_ = json.NewEncoder(w).Encode(map[string]string{
@@ -1258,6 +1369,29 @@ func writeATrustResult(w http.ResponseWriter, res map[string]any, err error) {
 			payload["code"] = code
 		}
 		w.WriteHeader(http.StatusBadRequest)
+		_ = json.NewEncoder(w).Encode(payload)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(res)
+}
+
+// writeUniVPNResult 是 writeLoginResult 的 UniVPN 版本（理由同上）。
+//
+// 挑战不是被拒绝的请求：短信验码错误用 409 + sms_code_bad，
+// 让前端保留挑战视图让用户重试。
+func writeUniVPNResult(w http.ResponseWriter, res map[string]any, err error) {
+	w.Header().Set("Content-Type", "application/json")
+	if err != nil {
+		code := service.UniVPNErrorCode(err)
+		status := http.StatusBadRequest
+		if code == "sms_code_bad" {
+			status = http.StatusConflict
+		}
+		payload := map[string]string{"error": err.Error()}
+		if code != "" {
+			payload["code"] = code
+		}
+		w.WriteHeader(status)
 		_ = json.NewEncoder(w).Encode(payload)
 		return
 	}
