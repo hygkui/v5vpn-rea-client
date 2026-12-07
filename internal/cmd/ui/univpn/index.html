@@ -1,0 +1,332 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>UniVPN SSL 客户端</title>
+  <link rel="stylesheet" href="style.css">
+  <script>
+    // Apply the cached theme before first paint; app.js reconciles it with
+    // setting.xml once the config arrives. All three UIs share this key.
+    (function () {
+      try {
+        var saved = localStorage.getItem('v5vpn-rea-theme');
+        document.documentElement.setAttribute('data-theme', saved === 'light' ? 'light' : 'dark');
+      } catch (e) {
+        document.documentElement.setAttribute('data-theme', 'dark');
+      }
+    })();
+  </script>
+  <link rel="icon" type="image/png" href="../icon.png">
+</head>
+<body>
+  <!-- ==================== 1. 登录前视图 ==================== -->
+  <!--
+    UniVPN 界面与 V5VPN / aTrust 是三套独立前端，不是同一页面的运行时
+    裁剪。这里刻意不出现：图形验证码（UniVPN 登录腿未观察到该能力）、
+    证书登录、V5VPN 的加密算法选择 —— 本后端没有对应实现，留着只会让
+    用户点到一个必然失败的按钮。
+
+    短信验码与口令过期改密是 UniVPN 登录腿的两个交互式分支，以登录卡
+    内的替换区块出现（不是弹窗）：挑战会话在后端服务里，页面切换不
+    应该让它看起来像"弹了个新登录"。
+  -->
+  <div id="view-login" class="view-login">
+    <div class="login-wrapper">
+      <div class="login-card">
+        <button type="button" class="theme-toggle js-theme-toggle" title="切换浅色/深色主题" aria-label="切换浅色/深色主题">
+          <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+        </button>
+        <div class="login-header">
+          <div class="brand-logo-wrap">
+            <img src="../icon.png" width="68" height="68" alt="UniVPN Logo" class="brand-img">
+          </div>
+          <h1 class="brand-title">UniVPN SSL <span class="version-badge">v0.6.0</span></h1>
+          <p class="brand-subtitle">联软 SSL VPN 接入客户端</p>
+        </div>
+
+        <!-- 协议界面切换。三套前端按协议分家，这里只做整页跳转；
+             跳转不影响后端会话，连接状态仍由各自的服务保持。 -->
+        <div class="proto-switch">
+          <span class="proto-switch-current">当前界面：UniVPN</span>
+          <a class="proto-switch-link" href="/v5vpn/">V5VPN</a>
+          <a class="proto-switch-link" href="/atrust/">aTrust</a>
+        </div>
+
+        <div id="login-alert" class="alert-box" style="display: none;"></div>
+
+        <!-- 1a. 账密登录表单 -->
+        <form id="login-form" class="login-form" onsubmit="return false;">
+          <div class="form-group">
+            <div class="label-row">
+              <label for="gateway-select">SSL VPN 网关：</label>
+              <button type="button" id="open-settings-btn" class="settings-trigger-btn" title="网关配置管理">⚙️ 切换/设置网关</button>
+            </div>
+            <div class="select-wrapper">
+              <select id="gateway-select" class="form-control"></select>
+            </div>
+            <div id="gateway-info-bar" class="gateway-info-bar">
+              <span id="gw-ip-port" class="info-pill">--</span>
+              <span class="algo-pill proto-univpn">UniVPN</span>
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="username-input">用户名：</label>
+            <div class="input-with-icon">
+              <span class="input-icon">👤</span>
+              <input type="text" id="username-input" class="form-control" placeholder="请输入 VPN 账号" autocomplete="username">
+            </div>
+          </div>
+
+          <div class="form-group">
+            <label for="password-input">登录密码：</label>
+            <div class="input-with-icon">
+              <span class="input-icon">🔒</span>
+              <input type="password" id="password-input" class="form-control" placeholder="请输入登录密码" autocomplete="current-password">
+              <button type="button" id="toggle-pwd-btn" class="icon-suffix-btn" title="显示/隐藏密码">👁</button>
+            </div>
+          </div>
+
+          <div class="form-options">
+            <label class="checkbox-label">
+              <input type="checkbox" id="remember-pwd-checkbox" checked>
+              <span>记住密码</span>
+            </label>
+            <label class="checkbox-label">
+              <input type="checkbox" id="auto-login-checkbox">
+              <span>自动登录</span>
+            </label>
+          </div>
+
+          <div class="action-btn-row">
+            <button type="submit" id="connect-btn" class="btn btn-primary btn-block">
+              <span class="btn-spinner" style="display: none;"></span>
+              <span id="connect-btn-text">立即连接</span>
+            </button>
+          </div>
+        </form>
+
+        <!-- 1b. 短信验码挑战（网关 MOREAUTH）：账密已被接受，
+             等待动态验证码完成二次认证。 -->
+        <form id="sms-form" class="login-form challenge-form" style="display: none;" onsubmit="return false;">
+          <div class="challenge-banner">
+            <span class="challenge-icon">📱</span>
+            <div class="challenge-body">
+              <strong>短信动态验证码</strong>
+              <div class="challenge-detail">网关已接受账号口令，并下发了短信验证码。请输入收到的验证码完成登录。</div>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="sms-code-input">动态验证码：</label>
+            <div class="input-with-icon">
+              <span class="input-icon">#️⃣</span>
+              <input type="text" id="sms-code-input" class="form-control" placeholder="请输入短信验证码" inputmode="numeric" autocomplete="one-time-code">
+            </div>
+          </div>
+          <div class="action-btn-row">
+            <button type="submit" id="sms-submit-btn" class="btn btn-primary btn-block">
+              <span class="btn-spinner" style="display: none;"></span>
+              <span id="sms-submit-btn-text">提交验证码</span>
+            </button>
+            <button type="button" id="sms-cancel-btn" class="btn btn-secondary btn-block">取消并返回登录</button>
+          </div>
+        </form>
+
+        <!-- 1c. 口令过期改密（网关判定初始/过期口令）：
+             改密成功后后端自动用新口令重登。 -->
+        <form id="pwd-form" class="login-form challenge-form" style="display: none;" onsubmit="return false;">
+          <div class="challenge-banner">
+            <span class="challenge-icon">🔑</span>
+            <div class="challenge-body">
+              <strong>需要修改密码</strong>
+              <div class="challenge-detail">您的密码为初始状态或已过期。请设置新密码，修改成功后将自动重新登录。</div>
+            </div>
+          </div>
+          <div class="form-group">
+            <label for="pwd-old-input">当前密码：</label>
+            <input type="password" id="pwd-old-input" class="form-control" placeholder="当前（过期）密码" autocomplete="current-password">
+          </div>
+          <div class="form-group">
+            <label for="pwd-new-input">新密码：</label>
+            <input type="password" id="pwd-new-input" class="form-control" placeholder="6–20 位，需包含字母与数字" autocomplete="new-password">
+          </div>
+          <div class="form-group">
+            <label for="pwd-confirm-input">确认新密码：</label>
+            <input type="password" id="pwd-confirm-input" class="form-control" placeholder="再次输入新密码" autocomplete="new-password">
+          </div>
+          <div class="action-btn-row">
+            <button type="submit" id="pwd-submit-btn" class="btn btn-primary btn-block">
+              <span class="btn-spinner" style="display: none;"></span>
+              <span id="pwd-submit-btn-text">修改密码并登录</span>
+            </button>
+            <button type="button" id="pwd-cancel-btn" class="btn btn-secondary btn-block">取消并返回登录</button>
+          </div>
+        </form>
+
+        <div class="login-footer">
+          <span>UniVPN Client <span class="app-version-text">v0.6.0</span> &bull; SSL VPN 接入</span>
+          <div class="footer-links">
+            <a href="https://github.com/hygkui/v5vpn-rea-client" class="github-link js-open-external" data-url="https://github.com/hygkui/v5vpn-rea-client" title="在浏览器中打开 GitHub 仓库">
+            <svg class="github-icon" viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+            <span>GitHub 开源</span>
+            <span class="star-badge">★ Star</span>
+          </a>
+            <button type="button" class="github-link js-check-updates" title="检查是否有新版本">⬇ 检查更新</button>
+          </div>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <!-- ==================== 2. 登录后视图 ==================== -->
+  <!--
+    没有「受保护应用」资源表：UniVPN 的资源可达性靠 L3 全隧道 + 推送
+    路由实现（数据面未实现），控制面没有可列出的资源概念。已连接视图
+    因此只展示会话状态，并明确提示数据面尚未实现。
+  -->
+  <div id="view-connected" class="view-connected" style="display: none;">
+    <header class="connected-header">
+      <div class="header-brand">
+        <img src="../icon.png" width="38" height="38" alt="Logo" class="header-logo">
+        <div class="header-titles">
+          <div class="header-main-title">UniVPN SSL VPN <span class="version-badge">v0.6.0</span></div>
+          <div class="header-sub-meta">
+            <span class="live-dot"></span>
+            <span id="connected-gw-name">已连接</span>
+          </div>
+        </div>
+      </div>
+      <div class="header-actions">
+        <button type="button" class="theme-toggle js-theme-toggle" title="切换浅色/深色主题" aria-label="切换浅色/深色主题">
+          <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M21 12.79A9 9 0 1 1 11.21 3 7 7 0 0 0 21 12.79z"/></svg>
+          <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" aria-hidden="true"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>
+        </button>
+        <button id="disconnect-btn" class="btn btn-danger">
+          <span>🛑 断开连接</span>
+        </button>
+      </div>
+    </header>
+
+    <main class="connected-main">
+      <section class="card status-overview-card">
+        <div class="status-grid">
+          <div class="status-col">
+            <div class="stat-label">连接状态</div>
+            <div class="stat-value">
+              <span class="status-pill status-connected">
+                <span class="status-dot"></span>
+                <span>已连接 (控制面会话)</span>
+              </span>
+            </div>
+          </div>
+          <div class="status-col">
+            <div class="stat-label">登录账号</div>
+            <div id="session-user-val" class="stat-value">-</div>
+          </div>
+          <div class="status-col">
+            <div class="stat-label">网关地址</div>
+            <div id="session-ip-val" class="stat-value">-</div>
+          </div>
+          <div class="status-col">
+            <div class="stat-label">会话 ID (Session)</div>
+            <div class="stat-value"><code id="session-id-val">-</code></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card resources-card">
+        <div class="card-header">
+          <div class="card-title-group">
+            <h2 class="card-title">隧道状态</h2>
+          </div>
+          <div class="header-action-group">
+            <button id="toggle-logs-btn" class="btn btn-secondary btn-sm">📋 运行日志</button>
+          </div>
+        </div>
+
+        <div class="resource-tip-banner">
+          <div class="tip-icon">⚠️</div>
+          <div class="tip-body">
+            <strong>数据面尚未实现：</strong>
+            当前版本完成了 UniVPN 的控制面登录（认证与会话），L3 隧道、
+            虚拟 IP 与路由下发仍在开发中。<strong>内网资源暂时不可达</strong>。
+          </div>
+        </div>
+      </section>
+
+      <section id="logs-panel" class="card logs-card" style="display: none;">
+        <div class="card-header">
+          <h3 class="card-title">实时运行日志</h3>
+          <div class="log-actions">
+            <button id="clear-logs-btn" class="btn btn-secondary btn-sm">清空日志</button>
+            <button id="close-logs-btn" class="btn btn-secondary btn-sm">收起日志</button>
+          </div>
+        </div>
+        <div id="log-console" class="log-console">
+          <div class="log-line log-info">[SYSTEM] 日志监控就绪.</div>
+        </div>
+      </section>
+    </main>
+
+    <footer class="connected-footer">
+      <span>UniVPN Client <span class="app-version-text">v0.6.0</span> &bull; SSL VPN 接入</span>
+      <span class="footer-sep">&bull;</span>
+      <a href="https://github.com/hygkui/v5vpn-rea-client" class="github-link js-open-external" data-url="https://github.com/hygkui/v5vpn-rea-client" title="在浏览器中打开 GitHub 仓库">
+        <svg class="github-icon" viewBox="0 0 16 16" width="13" height="13" fill="currentColor" aria-hidden="true"><path d="M8 0C3.58 0 0 3.58 0 8c0 3.54 2.29 6.53 5.47 7.59.4.07.55-.17.55-.38 0-.19-.01-.82-.01-1.49-2.01.37-2.53-.49-2.69-.94-.09-.23-.48-.94-.82-1.13-.28-.15-.68-.52-.01-.53.63-.01 1.08.58 1.23.82.72 1.21 1.87.87 2.33.66.07-.52.28-.87.51-1.07-1.78-.2-3.64-.89-3.64-3.95 0-.87.31-1.59.82-2.15-.08-.2-.36-1.02.08-2.12 0 0 .67-.21 2.2.82.64-.18 1.32-.27 2-.27s1.36.09 2 .27c1.53-1.04 2.2-.82 2.2-.82.44 1.1.16 1.92.08 2.12.51.56.82 1.27.82 2.15 0 3.07-1.87 3.75-3.65 3.95.29.25.54.73.54 1.48 0 1.07-.01 1.93-.01 2.2 0 .21.15.46.55.38A8.01 8.01 0 0 0 16 8c0-4.42-3.58-8-8-8Z"/></svg>
+        <span>GitHub 开源</span>
+        <span class="star-badge">★ Star</span>
+      </a>
+      <button type="button" class="github-link js-check-updates" title="检查是否有新版本">⬇ 检查更新</button>
+    </footer>
+  </div>
+
+  <!-- ==================== 3. 网关配置与切换弹窗 (Modal) ==================== -->
+  <div id="settings-modal" class="modal-overlay" style="display: none;">
+    <div class="modal-dialog">
+      <div class="modal-header">
+        <h3 class="modal-title">⚙️ UniVPN 网关配置与管理</h3>
+        <button type="button" id="close-modal-btn" class="modal-close-btn" title="关闭">&times;</button>
+      </div>
+
+      <div class="modal-body">
+        <div class="modal-section-header">
+          <h4>已保存的 UniVPN 网关</h4>
+        </div>
+
+        <div class="table-container modal-table">
+          <table class="data-table">
+            <thead>
+              <tr>
+                <th>网关名称</th>
+                <th>IP 地址与端口</th>
+                <th>协议</th>
+                <th>已存账号</th>
+                <th>操作</th>
+              </tr>
+            </thead>
+            <tbody id="gateways-tbody"></tbody>
+          </table>
+        </div>
+
+        <div class="add-gw-card">
+          <h4>➕ 添加新的 UniVPN 网关</h4>
+          <div class="gw-inputs-grid">
+            <input type="text" id="new-gw-name" class="form-control" placeholder="网关名称 (最多20字)" maxlength="20">
+            <input type="text" id="new-gw-ip" class="form-control" placeholder="SSL VPN 网关 IP 或域名" maxlength="64">
+            <input type="number" id="new-gw-port" class="form-control" placeholder="端口" value="443" min="1" max="65535">
+            <button id="add-gw-btn" class="btn btn-primary">添加网关</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="modal-footer">
+        <button id="modal-done-btn" class="btn btn-primary">完成并关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="app.js"></script>
+</body>
+</html>

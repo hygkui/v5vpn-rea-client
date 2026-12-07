@@ -1,6 +1,6 @@
 # UI 主题设计
 
-客户端提供深/浅两套配色，V5VPN 与 aTrust 两套独立前端都支持。
+客户端提供深/浅两套配色，V5VPN、aTrust 与 UniVPN 三套独立前端都支持。
 
 ## 决策
 
@@ -15,16 +15,16 @@
 - **IPC 与 HTTP 等价**：`VPNService.SetTheme` 经 `mygo.BindAs` 暴露给 WebView，
   `/api/theme` 供浏览器/测试回退路径使用。HTTP 端点要求 `Content-Type: application/json`，
   与 `/api/web-proxy/config` 一致，阻止跨站简单请求改写配置。
-- **两套 CSS 各自维护覆盖块**：`ui_structure_test.go` 约束两套界面不得共享样式文件，
-  所以浅色变量与少量硬编码颜色的覆盖规则在 `v5vpn/style.css` 与 `atrust/style.css`
-  中各写一份，改动时必须同步。
+- **三套 CSS 各自维护覆盖块**：`ui_structure_test.go` 约束各套界面不得共享样式文件，
+  所以浅色变量与少量硬编码颜色的覆盖规则在 `v5vpn/style.css`、`atrust/style.css`
+  与 `univpn/style.css` 中各写一份，改动时必须同步。
 
 ## 反面案例
 
 - 只把主题写进 `localStorage`：换用户数据目录、清理站点数据或改用浏览器直连时偏好丢失，
-  且两套界面之间无法保证一致。
-- 把整个样式表复制成 `style-light.css`：两套界面 × 两套主题 = 四份样式，后续任何控件改动
-  都要改四处；现在只覆盖语义变量和十几个写死的深色值。
+  且三套界面之间无法保证一致。
+- 把整个样式表复制成 `style-light.css`：三套界面 × 两套主题 = 六份样式，后续任何控件改动
+  都要改六处；现在只覆盖语义变量和十几个写死的深色值。
 
 ## 守卫测试
 
