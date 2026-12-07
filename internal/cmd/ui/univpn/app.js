@@ -96,6 +96,19 @@
       const res = await fetch('/api/config');
       return await res.json();
     },
+    async setTheme(theme) {
+      if (window.VPNService && window.VPNService.setTheme) {
+        return await window.VPNService.setTheme(theme);
+      }
+      const res = await fetch('/api/theme', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ theme })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '主题切换失败');
+      return data;
+    },
     // UniVPN 的认证链是单个表单往返（login.html），但短信挑战会再
     // 追加一轮；40s 超时与 atrust 对齐，覆盖冷启动网关。
     async login(gwId, username, password, remember, auto) {
@@ -251,6 +264,28 @@
       passwordInput.type = 'password';
       togglePwdBtn.textContent = '👁';
     }
+  });
+
+  // Theme: localStorage is only a first-paint cache; setting.xml is the
+  // source of truth and is reconciled in loadAppConfig().
+  const THEME_KEY = 'v5vpn-rea-theme';
+  function applyTheme(theme) {
+    const normalized = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', normalized);
+    try { localStorage.setItem(THEME_KEY, normalized); } catch (_) {}
+  }
+
+  document.querySelectorAll('.js-theme-toggle').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      applyTheme(next);
+      try {
+        await api.setTheme(next);
+      } catch (err) {
+        applyTheme(next === 'light' ? 'dark' : 'light');
+        console.error('Failed to save theme:', err);
+      }
+    });
   });
 
   // External links (GitHub footer etc.): open in system browser, not WebView
@@ -816,6 +851,7 @@
   async function loadAppConfig() {
     try {
       config = await api.getConfig();
+      applyTheme(config.theme || 'dark');
       populateGateways(config.gateways, config.lastUseGateway);
       rememberPwdCheckbox.checked = config.remember !== false;
       if (config.appVersion) {

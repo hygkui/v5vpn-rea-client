@@ -32,6 +32,10 @@ type CommonXML struct {
 	Remember   int `xml:"remember,attr"`
 	AutoLogin  int `xml:"autologin,attr"`
 	TrayNotify int `xml:"trayNotify,attr"`
+	// Theme is an application-level UI preference. Omitted when unset so
+	// files written by this client stay compatible with the original
+	// V5VPN client, and an absent attribute keeps the historical dark UI.
+	Theme string `xml:"theme,attr,omitempty"`
 }
 
 type GatewayList struct {
@@ -143,6 +147,24 @@ func (g GatewayProfile) IsATrust() bool {
 	return g.EffectiveProtocol() == ProtocolATrust
 }
 
+// UI theme values. An empty string is historical "dark": every config file
+// written before this setting existed had no theme attribute, and defaulting
+// to dark keeps those installs visually unchanged after an update.
+const (
+	ThemeDark  = "dark"
+	ThemeLight = "light"
+)
+
+// EffectiveTheme normalizes the stored preference to one of the two themes
+// the UI actually implements. Unknown values fall back to dark instead of
+// leaving the page in an unstyled in-between state.
+func EffectiveTheme(theme string) string {
+	if theme == ThemeLight {
+		return ThemeLight
+	}
+	return ThemeDark
+}
+
 // IsUniVPN reports whether this gateway is served by the UniVPN backend.
 func (g GatewayProfile) IsUniVPN() bool {
 	return g.EffectiveProtocol() == ProtocolUniVPN
@@ -156,6 +178,8 @@ type AppConfig struct {
 	Remember       bool             `json:"remember"`
 	HideToTray     bool             `json:"hideToTray"`
 	Gateways       []GatewayProfile `json:"gateways"`
+	// Theme is the UI color scheme. Empty means dark (legacy configs).
+	Theme string `json:"theme,omitempty"`
 }
 
 // userDataDir is the per-user application data directory where the
@@ -253,6 +277,7 @@ func LoadSettingXML(path string) (*AppConfig, error) {
 		Remember:       raw.Common.Remember == 1,
 		HideToTray:     raw.Common.HideToTray == 1,
 		Gateways:       make([]GatewayProfile, 0, len(raw.Gateway.Gateways)),
+		Theme:          raw.Common.Theme,
 	}
 
 	for idx, gw := range raw.Gateway.Gateways {
@@ -322,6 +347,7 @@ func (cfg *AppConfig) saveToPath(targetPath string) error {
 			HideToTray: boolToInt(cfg.HideToTray),
 			Remember:   boolToInt(cfg.Remember),
 			AutoLogin:  boolToInt(cfg.AutoLogin),
+			Theme:      cfg.Theme,
 		},
 		Gateway: GatewayList{
 			LastUseGateway: cfg.LastUseGateway,

@@ -10,6 +10,8 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 	"testing/fstest"
@@ -564,5 +566,60 @@ func TestWebProxyConfigRouteRequiresJSONContent(t *testing.T) {
 	rec = postJSON(t, h, "/api/web-proxy/config", `{"pacEnabled":false,"extraTargets":""}`)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("JSON POST: status = %d，期望 200。body=%s", rec.Code, rec.Body)
+	}
+}
+
+// TestThemeRoutesExposeAndPersistPreference locks the full path both UIs
+// depend on: /api/config reports the normalized theme, /api/theme persists it
+// through VPNService.SetTheme, and a cross-origin simple request cannot write
+// it (same guard as /api/web-proxy/config).
+func TestThemeRoutesExposeAndPersistPreference(t *testing.T) {
+	temp := t.TempDir()
+	config.SetUserDataDir(temp)
+	t.Cleanup(func() { config.SetUserDataDir("") })
+	if err := os.WriteFile(filepath.Join(temp, config.SettingXMLFilename), []byte(`<?xml version="1.0" encoding="UTF-8"?>
+<SETTING_INFO><COMMON remember="1"></COMMON><GATEWAY></GATEWAY></SETTING_INFO>`), 0o600); err != nil {
+		t.Fatalf("write isolated config: %v", err)
+	}
+	h, v5, _ := newTestRouter(t)
+
+	getConfig := func() map[string]any {
+		req := httptest.NewRequest(http.MethodGet, "/api/config", nil)
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusOK {
+			t.Fatalf("GET /api/config = %d", rec.Code)
+		}
+		var payload map[string]any
+		if err := json.Unmarshal(rec.Body.Bytes(), &payload); err != nil {
+			t.Fatalf("decode /api/config: %v", err)
+		}
+		return payload
+	}
+
+	if got := getConfig()["theme"]; got != config.ThemeDark {
+		t.Fatalf("legacy config theme in /api/config = %v, want %q", got, config.ThemeDark)
+	}
+
+	rec := postJSON(t, h, "/api/theme", `{"theme":"light"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("POST /api/theme = %d, body=%s", rec.Code, rec.Body)
+	}
+	if got := v5.GetConfig().Theme; got != config.ThemeLight {
+		t.Errorf("service theme = %q, want %q", got, config.ThemeLight)
+	}
+	if got := getConfig()["theme"]; got != config.ThemeLight {
+		t.Errorf("/api/config theme = %v, want %q", got, config.ThemeLight)
+	}
+
+	req := httptest.NewRequest(http.MethodPost, "/api/theme", strings.NewReader(`{"theme":"dark"}`))
+	req.Header.Set("Content-Type", "text/plain")
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, req)
+	if rec.Code != http.StatusUnsupportedMediaType {
+		t.Errorf("text/plain POST /api/theme = %d, want 415", rec.Code)
+	}
+	if got := v5.GetConfig().Theme; got != config.ThemeLight {
+		t.Errorf("text/plain POST changed theme to %q", got)
 	}
 }

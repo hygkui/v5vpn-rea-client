@@ -77,6 +77,19 @@
       const res = await fetch('/api/config');
       return await res.json();
     },
+    async setTheme(theme) {
+      if (window.VPNService && window.VPNService.setTheme) {
+        return await window.VPNService.setTheme(theme);
+      }
+      const res = await fetch('/api/theme', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ theme })
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.error || '主题切换失败');
+      return data;
+    },
     // aTrust 的认证链是四个往返（authConfig → psw → authCheck → onlineInfo），
     // 冷启动网关上前两个就可能各花几秒，所以超时上限比 V5VPN 宽得多。
     // 资源拉取是异步的，不在这条链上。
@@ -200,6 +213,28 @@
       passwordInput.type = 'password';
       togglePwdBtn.textContent = '👁';
     }
+  });
+
+  // Theme: localStorage is only a first-paint cache; setting.xml is the
+  // source of truth and is reconciled in loadAppConfig().
+  const THEME_KEY = 'v5vpn-rea-theme';
+  function applyTheme(theme) {
+    const normalized = theme === 'light' ? 'light' : 'dark';
+    document.documentElement.setAttribute('data-theme', normalized);
+    try { localStorage.setItem(THEME_KEY, normalized); } catch (_) {}
+  }
+
+  document.querySelectorAll('.js-theme-toggle').forEach(btn => {
+    btn.addEventListener('click', async () => {
+      const next = document.documentElement.getAttribute('data-theme') === 'light' ? 'dark' : 'light';
+      applyTheme(next);
+      try {
+        await api.setTheme(next);
+      } catch (err) {
+        applyTheme(next === 'light' ? 'dark' : 'light');
+        console.error('Failed to save theme:', err);
+      }
+    });
   });
 
   // External links (GitHub footer etc.): open in system browser, not WebView
@@ -772,6 +807,7 @@
   async function loadAppConfig() {
     try {
       config = await api.getConfig();
+      applyTheme(config.theme || 'dark');
       populateGateways(config.gateways, config.lastUseGateway);
       rememberPwdCheckbox.checked = config.remember !== false;
       if (config.appVersion) {

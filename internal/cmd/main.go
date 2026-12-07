@@ -580,8 +580,39 @@ func newAPIRouter(uiFS fs.FS, vpnService *service.VPNService, atrustSvc *service
 			"autoLogin":      cfg.AutoLogin,
 			"sourcePath":     cfg.SourcePath,
 			"appVersion":     AppVersion,
+			"theme":          config.EffectiveTheme(cfg.Theme),
 		}
 		_ = json.NewEncoder(w).Encode(resp)
+	})
+
+	// UI theme preference. Same explicit-JSON guard as /api/web-proxy/config:
+	// this endpoint writes to setting.xml, so a cross-origin text/plain form
+	// post must not be able to flip it.
+	mux.HandleFunc("/api/theme", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method != http.MethodPost {
+			http.Error(w, "Method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if ct := r.Header.Get("Content-Type"); ct != "application/json" {
+			w.WriteHeader(http.StatusUnsupportedMediaType)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": "Content-Type must be application/json"})
+			return
+		}
+		var req struct {
+			Theme string `json:"theme"`
+		}
+		if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+			w.WriteHeader(http.StatusBadRequest)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		if err := vpnService.SetTheme(req.Theme); err != nil {
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(map[string]string{"error": err.Error()})
+			return
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"success": true, "theme": config.EffectiveTheme(req.Theme)})
 	})
 
 	mux.HandleFunc("/api/status", func(w http.ResponseWriter, r *http.Request) {

@@ -1,5 +1,10 @@
 # 更新日志
 
+## Unreleased
+
+- 重新设计应用图标：青蓝渐变圆角方形 + 白色盾牌与镂空钥匙孔，盾内标注「V5」，安全语义明确且 16px 托盘尺寸仍可辨认；以 `assets/icon.svg` 为唯一源图，栅格化生成全部 PNG/ICO（[#14](https://github.com/hygkui/v5vpn-rea-client/issues/14)）。
+- 新增浅色主题：登录卡片右上角（连接后为表头）可切换深/浅色，偏好写入 `setting.xml` 的 `COMMON theme` 属性并在重启后保留；V5VPN、aTrust 与 UniVPN 三套界面同步支持。
+
 ## 0.7.0
 
 Linux 原生 IPsec 数据面、Cookie 线上格式修复与验证码链路修正由 **@BaekElk19** 贡献
