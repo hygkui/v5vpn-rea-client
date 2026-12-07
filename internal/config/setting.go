@@ -108,11 +108,12 @@ type GatewayProfile struct {
 	// Empty means V5VPN. That zero value is deliberate: existing
 	// setting.xml files have no such field, so they deserialize to ""
 	// and keep working without any migration. Only an explicit "atrust"
-	// routes the gateway to the aTrust backend.
+	// / "univpn" routes the gateway to the matching backend.
 	//
 	// Protocol is a property of the *gateway*, not a global switch —
-	// that is what lets both backends coexist in one install without
-	// V5VPN's path being touched (see ATRUST_PROTOCOL_ANALYSIS.md §14.5).
+	// that is what lets the backends coexist in one install without
+	// V5VPN's path being touched (see ATRUST_PROTOCOL_ANALYSIS.md §14.5;
+	// UniVPN 侧同理，见 docs/auth-flow.md 与 .backup/univpn/spec/08)。
 	Protocol string `json:"protocol,omitempty"`
 }
 
@@ -121,6 +122,7 @@ type GatewayProfile struct {
 const (
 	ProtocolV5VPN  = "v5vpn"
 	ProtocolATrust = "atrust"
+	ProtocolUniVPN = "univpn"
 )
 
 // EffectiveProtocol returns the protocol to use for this gateway,
@@ -129,6 +131,8 @@ func (g GatewayProfile) EffectiveProtocol() string {
 	switch g.Protocol {
 	case ProtocolATrust:
 		return ProtocolATrust
+	case ProtocolUniVPN:
+		return ProtocolUniVPN
 	default:
 		return ProtocolV5VPN
 	}
@@ -137,6 +141,11 @@ func (g GatewayProfile) EffectiveProtocol() string {
 // IsATrust reports whether this gateway is served by the aTrust backend.
 func (g GatewayProfile) IsATrust() bool {
 	return g.EffectiveProtocol() == ProtocolATrust
+}
+
+// IsUniVPN reports whether this gateway is served by the UniVPN backend.
+func (g GatewayProfile) IsUniVPN() bool {
+	return g.EffectiveProtocol() == ProtocolUniVPN
 }
 
 // AppConfig represents application settings used by the client

@@ -36,6 +36,7 @@ mygo-update.pub
 /test/node_modules/
 /.tmp-rea/
 /.tmp-search/
+/.tmp-univpn/
 
 # Test binary
 *.test
@@ -53,6 +54,13 @@ mygo-update.pub
 /test/mock/atrust/requests.log
 /test/mock/atrust/run.log
 /test/mock/atrust/sessions.json
+# test/mock/univpn writes these into its -dir when started.
+/test/mock/univpn/mock_tls_cert.pem
+/test/mock/univpn/mock_tls_key.pem
+/test/mock/univpn/requests.log
+/test/mock/univpn/run.log
+/test/mock/univpn/sessions.json
+/test/mock/univpn/passwords.json
 
 # Output of the go coverage tool
 *.out
