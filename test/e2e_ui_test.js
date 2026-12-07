@@ -433,6 +433,20 @@ async function runScenario(page) {
       if (!isATrust && !demoVisible) {
         throw new Error(`V5VPN 界面下拉里应有演示网关（零值 protocol 属于 V5VPN）: ${optionTexts.join(' | ')}`);
       }
+      // 浅色主题是用户可见行为：切过去要真的换配色并写入 setting.xml，
+      // 再切回来，让后续截图仍以深色为基线。
+      await page.click('.js-theme-toggle');
+      await page.waitForFunction(() => document.documentElement.getAttribute('data-theme') === 'light');
+      const lightBg = await page.evaluate(() => getComputedStyle(document.body).backgroundColor);
+      if (lightBg === 'rgb(11, 17, 32)') {
+        throw new Error(`浅色主题背景未生效: ${lightBg}`);
+      }
+      await page.waitForFunction(
+        () => fetch('/api/config').then(r => r.json()).then(j => j.theme === 'light'),
+        { polling: 200, timeout: 5000 }
+      );
+      await page.click('.js-theme-toggle');
+      await page.waitForFunction(() => document.documentElement.getAttribute('data-theme') === 'dark');
       return `页面标题: ${title}；切换到另一协议: ${switchHref}；下拉网关数=${optionTexts.length}（含演示网关=${demoVisible}）`;
     },
   });

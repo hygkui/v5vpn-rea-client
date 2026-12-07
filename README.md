@@ -214,7 +214,7 @@ v5vpn-rea/
 │   ├── proxy/            # 本地 TCP 端口映射与 SSL HTTP CONNECT 隧道代理引擎
 │   └── service/          # 供 MyGo 前端调用的强类型 IPC 业务服务
 ├── configs/              # 本地运行配置（含保存凭证，已移出版本控制）
-├── assets/               # 原创多分辨率盾牌图标与静态资源
+├── assets/               # 图标源文件 icon.svg 与由它生成的各尺寸 PNG/ICO
 ├── docs/                 # 分析研究参考资料与发布检查清单
 ├── test/                 # 测试与 mock 网关（v5vpn / atrust），UI E2E 脚本
 ├── build.bat             # Windows 一键构建脚本

@@ -1378,3 +1378,131 @@ button.github-link {
   border-color: rgba(239, 68, 68, 0.35);
   background: rgba(239, 68, 68, 0.08);
 }
+
+/* ==================== 9. 浅色主题 ==================== */
+/* 基础样式仅定义深色。这里重映射语义变量，并覆盖少数写死的深色表面/文字；
+   其余规则继续读取变量，两套主题不会各自漂移。 */
+:root[data-theme="light"] {
+  color-scheme: light;
+  --bg-primary: #eef4fb;
+  --bg-secondary: #e6eef8;
+  --bg-card: #ffffff;
+  --bg-input: #ffffff;
+  --bg-hover: #eef4f9;
+  --text-main: #17263c;
+  --text-muted: #526379;
+  --text-dim: #8493a8;
+  --border: #d6e1ed;
+  --border-focus: #0d9488;
+  --accent: #0d9488;
+  --accent-hover: #0b7f75;
+  --accent-glow: rgba(13, 148, 136, 0.16);
+  --success: #0d9488;
+  --warning: #b45309;
+  --danger: #dc2626;
+  --danger-hover: #b91c1c;
+  --shadow-card: 0 14px 32px -12px rgba(30, 58, 95, 0.22), 0 4px 10px -4px rgba(30, 58, 95, 0.10);
+  --shadow-glow: 0 0 18px rgba(13, 148, 136, 0.14);
+}
+
+:root[data-theme="light"] .view-login {
+  background: radial-gradient(circle at 50% 22%, #ffffff 0%, #ecf3fa 52%, #dae9f6 100%);
+}
+:root[data-theme="light"] .login-card {
+  box-shadow: var(--shadow-card), 0 0 24px rgba(13, 148, 136, 0.06);
+}
+:root[data-theme="light"] .brand-logo-wrap {
+  filter: drop-shadow(0 4px 10px rgba(13, 148, 136, 0.28));
+}
+:root[data-theme="light"] .brand-title,
+:root[data-theme="light"] .header-main-title,
+:root[data-theme="light"] .card-title,
+:root[data-theme="light"] .modal-title,
+:root[data-theme="light"] .modal-close-btn:hover,
+:root[data-theme="light"] .github-link:hover,
+:root[data-theme="light"] .modal-section-header h4,
+:root[data-theme="light"] .add-gw-card h4,
+:root[data-theme="light"] .gw-name-text {
+  color: var(--text-main);
+}
+:root[data-theme="light"] .alert-info { color: #0369a1; }
+:root[data-theme="light"] .settings-trigger-btn,
+:root[data-theme="light"] .proto-switch-link,
+:root[data-theme="light"] .badge-primary,
+:root[data-theme="light"] .proxy-link,
+:root[data-theme="light"] .btn-select,
+:root[data-theme="light"] .algo-pill.algo-tls,
+:root[data-theme="light"] .badge-loading,
+:root[data-theme="light"] .mini-spinner { color: #0e7490; }
+:root[data-theme="light"] .settings-trigger-btn:hover,
+:root[data-theme="light"] .btn-select:hover { color: var(--accent-hover); }
+:root[data-theme="light"] .algo-pill.proto-v5vpn,
+:root[data-theme="light"] .gw-users-cell,
+:root[data-theme="light"] .log-line .log-info,
+:root[data-theme="light"] .modal-table .data-table th { color: var(--text-muted); }
+:root[data-theme="light"] .btn-secondary:hover { background: var(--bg-hover); }
+:root[data-theme="light"] .btn-spinner {
+  border-color: rgba(13, 148, 136, 0.25);
+  border-top-color: var(--accent);
+}
+:root[data-theme="light"] .github-link,
+:root[data-theme="light"] .proto-switch,
+:root[data-theme="light"] .data-table tr:hover,
+:root[data-theme="light"] .gw-row:hover { background: rgba(13, 148, 136, 0.05); }
+:root[data-theme="light"] .data-table th,
+:root[data-theme="light"] .add-gw-card { background: #f4f8fc; }
+:root[data-theme="light"] .log-console,
+:root[data-theme="light"] .modal-dialog,
+:root[data-theme="light"] .modal-table { background: var(--bg-card); }
+:root[data-theme="light"] .gw-code {
+  color: #334155;
+  background: #f1f5f9;
+  border-color: var(--border);
+}
+:root[data-theme="light"] .gw-dot { background: #94a3b8; }
+:root[data-theme="light"] .log-line .log-success { color: #0d9488; }
+:root[data-theme="light"] .log-line .log-warn,
+:root[data-theme="light"] .star-badge { color: #b45309; }
+:root[data-theme="light"] .log-line .log-error,
+:root[data-theme="light"] .btn-delete { color: #dc2626; }
+:root[data-theme="light"] .modal-overlay { background: rgba(15, 23, 42, 0.45); }
+:root[data-theme="light"] .modal-dialog {
+  border-color: var(--border);
+  box-shadow: 0 24px 48px -12px rgba(30, 58, 95, 0.28);
+}
+:root[data-theme="light"] .modal-header,
+:root[data-theme="light"] .modal-footer,
+:root[data-theme="light"] .modal-table,
+:root[data-theme="light"] .modal-table .data-table th,
+:root[data-theme="light"] .add-gw-card { border-color: var(--border); }
+:root[data-theme="light"] *::-webkit-scrollbar-thumb { background: rgba(15, 23, 42, 0.18); }
+:root[data-theme="light"] *::-webkit-scrollbar-thumb:hover { background: rgba(15, 23, 42, 0.32); }
+
+/* 主题切换按钮：登录卡片右上角绝对定位，连接页表头回到常规流式布局。 */
+.theme-toggle {
+  position: absolute;
+  top: 12px;
+  right: 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 32px;
+  height: 32px;
+  padding: 0;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  background: var(--bg-hover);
+  color: var(--text-muted);
+  cursor: pointer;
+  transition: color 0.15s ease, border-color 0.15s ease, background 0.15s ease;
+}
+.theme-toggle:hover { color: var(--accent); border-color: var(--accent); }
+.theme-icon { display: none; width: 17px; height: 17px; }
+:root[data-theme="dark"] .theme-icon-moon,
+:root[data-theme="light"] .theme-icon-sun { display: block; }
+.header-actions .theme-toggle {
+  position: static;
+  width: 34px;
+  height: 34px;
+  margin-left: 8px;
+}

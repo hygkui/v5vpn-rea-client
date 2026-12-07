@@ -331,6 +331,25 @@ func (s *VPNService) SetLastUseGateway(name string) error {
 	return s.Config.SaveSettingXML("")
 }
 
+// SetTheme persists the UI color scheme in setting.xml. Values are normalized
+// through config.EffectiveTheme, so callers can send either implemented theme
+// without having to know that older config files omit the attribute entirely.
+// The write is immediate, matching the other preference setters: a theme
+// change must survive a restart even if the window is closed right after it.
+func (s *VPNService) SetTheme(theme string) error {
+	theme = config.EffectiveTheme(theme)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.Config == nil {
+		return fmt.Errorf("配置尚未加载")
+	}
+	if s.Config.Theme == theme {
+		return nil
+	}
+	s.Config.Theme = theme
+	return s.Config.SaveSettingXML("")
+}
+
 // SaveGateway adds or updates a gateway profile.
 //
 // When an existing profile matches by ID or name, only the fields the caller

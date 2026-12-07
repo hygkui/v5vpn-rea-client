@@ -1,0 +1,35 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" role="img" aria-label="V5VPN rea — secure access">
+  <!--
+    Source artwork for every raster icon in this repository.
+    Rendered to PNG/ICO from this file; do not edit the generated images.
+
+    Meaning:
+      shield   — protected access to internal resources (the security promise)
+      keyhole  — gateway-driven MFA chain (password / cert / SMS / OTP)
+      cut-out  — the keyhole is negative space, so the brand gradient shows
+                 through instead of being a second flat colour
+    Rounded square matches the existing app-icon shape; cyan→teal matches the
+    UI accent (#0d9488 in the light theme). Geometry is deliberately simpler
+    than the original vendor shield so it stays legible down to 16px.
+      V5       — project name, set below the keyhole in the accent colour
+  -->
+  <defs>
+    <linearGradient id="brand" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#22d3ee"/>
+      <stop offset="1" stop-color="#0d9488"/>
+    </linearGradient>
+    <mask id="keyhole">
+      <rect width="1024" height="1024" fill="#000000"/>
+      <path d="M512 178 L802 302 L802 552 C802 726 686 836 512 908 C338 836 222 726 222 552 L222 302 Z" fill="#ffffff"/>
+      <circle cx="512" cy="440" r="82" fill="#000000"/>
+      <path d="M456 472 H568 L604 620 H420 Z" fill="#000000"/>
+    </mask>
+  </defs>
+
+  <rect x="48" y="48" width="928" height="928" rx="235" fill="url(#brand)"/>
+  <rect x="76" y="76" width="872" height="872" rx="210" fill="none" stroke="#ffffff" stroke-opacity="0.16" stroke-width="8"/>
+
+  <rect width="1024" height="1024" fill="#ffffff" mask="url(#keyhole)"/>
+  <text x="512" y="780" text-anchor="middle" font-family="Segoe UI, Arial, sans-serif"
+        font-size="168" font-weight="700" fill="#0d9488">V5</text>
+</svg>
