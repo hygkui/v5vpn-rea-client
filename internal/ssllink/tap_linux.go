@@ -15,8 +15,10 @@ package ssllink
 //	          ip、ifconfig 这类外部命令——最小系统、受控环境里不一定有，从桌面
 //	          启动的进程也未必找得到 /usr/sbin。
 //	权限      创建网卡和改路由都需要 root 或 CAP_NET_ADMIN。
-//	I/O       设备文件交给 Go 的运行时轮询器（非阻塞 + epoll）：读阻塞时只挂起
-//	          协程，关闭文件即可唤醒。
+//	ioctl     TUNSETIFF 在设备文件上执行；读改网卡标志（IFF_UP）必须经 IP 套接字
+//	          下发，设备文件不接受这类命令（实测返回 EINVAL）。
+//	I/O       设备文件以非阻塞方式打开，挂上网卡之后才交给 os.NewFile，由运行时
+//	          轮询器（epoll）接管：读阻塞时只挂起协程，关闭文件即可唤醒。
 //
 // netlink 报文的构造与应答解析在 netlinkmsg.go（纯函数，各平台都有单元测试）。
 
@@ -60,7 +62,15 @@ func OpenTap(selector string) (TapDevice, error) {
 // 包信息头）。对外用 OpenTap；三层模式（IFF_TUN）目前只在设备层测试里使用，
 // 用来在真实内核上验证 packetdevice.go 的三层适配。
 func openLinuxDev(selector string, flags uint16) (*linuxTap, error) {
-	f, err := os.OpenFile(tunDevice, os.O_RDWR, 0)
+	// 以非阻塞方式打开，先挂上网卡，之后才交给 os.NewFile。
+	//
+	// 不能用 os.OpenFile：它在打开的那一刻就把描述符交给运行时的轮询器，而
+	// 此时设备还没有执行 TUNSETIFF、没有挂上网卡，内核对它的 poll 返回
+	// EPOLLERR。Go 1.27 起这个事件会被记在描述符上，之后第一次真正需要阻塞
+	// 等待的读直接返回 "not pollable"，而不是等到有包为止（2026-12-14 在真实
+	// 内核上踩到：隧道空闲时读网卡正是这种情况，之前"有包可读"的读都碰不到
+	// 它）。挂上网卡之后再注册，轮询器看到的就一直是正常状态。
+	fd, err := syscall.Open(tunDevice, syscall.O_RDWR|syscall.O_CLOEXEC|syscall.O_NONBLOCK, 0)
 	if err != nil {
 		switch {
 		case errors.Is(err, syscall.ENOENT), errors.Is(err, syscall.ENODEV):
@@ -70,51 +80,55 @@ func openLinuxDev(selector string, flags uint16) (*linuxTap, error) {
 		}
 		return nil, fmt.Errorf("ssllink: 打开 %s 失败: %w", tunDevice, err)
 	}
+	ok := false
+	defer func() {
+		if !ok {
+			_ = syscall.Close(fd)
+		}
+	}()
 	name := strings.TrimSpace(selector)
 	if name == "" {
-		name = "tap%d" // 让内核挑一个空闲编号
+		// 让内核挑一个空闲编号；名字按设备形态取，诊断输出里一眼能分辨二层 / 三层。
+		if flags&syscall.IFF_TUN != 0 {
+			name = "tun%d"
+		} else {
+			name = "tap%d"
+		}
 	}
 	if len(name) >= 16 {
 		// ifr_name 是 16 字节，必须留一个字节放结束符。
-		_ = f.Close()
 		return nil, fmt.Errorf("ssllink: 网卡名 %q 过长（最多 15 个字符）", name)
 	}
 
-	t := &linuxTap{f: f}
 	var ifr [ifreqSize]byte
 	copy(ifr[:], name)
 	binary.NativeEndian.PutUint16(ifr[16:18], flags)
-	if err := t.ioctl(syscall.TUNSETIFF, unsafe.Pointer(&ifr[0])); err != nil {
-		_ = f.Close()
-		if errors.Is(err, syscall.EPERM) {
+	// TUNSETIFF 必须在设备文件本身上执行；执行后描述符保持非阻塞模式。
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(syscall.TUNSETIFF), uintptr(unsafe.Pointer(&ifr[0])))
+	if errno != 0 {
+		if errors.Is(errno, syscall.EPERM) {
 			return nil, errors.New("ssllink: 创建虚拟网卡被拒绝（需要 root 或 CAP_NET_ADMIN）")
 		}
-		return nil, fmt.Errorf("ssllink: 创建虚拟网卡失败: %w", err)
+		return nil, fmt.Errorf("ssllink: 创建虚拟网卡失败: %w", errno)
 	}
-	t.name = cString(ifr[:16])
-	return t, nil
+	ok = true
+	// os.NewFile 发现描述符是非阻塞模式，会把它交给运行时轮询器：读阻塞时只
+	// 挂起协程，关闭文件即可唤醒。
+	return &linuxTap{f: os.NewFile(uintptr(fd), tunDevice), name: cString(ifr[:16])}, nil
 }
 
-// ioctl 在设备文件上执行一个 ioctl。
-//
-// 经 SyscallConn 进行，而不是先取 Fd()：Fd() 会把文件切回阻塞模式，之后读会
-// 占住一个系统线程，关闭文件也唤不醒阻塞中的读。
-func (t *linuxTap) ioctl(req uint, arg unsafe.Pointer) error {
-	rc, err := t.f.SyscallConn()
+// ifIoctl 经一个 IP 套接字执行网卡 ioctl（SIOCGIFFLAGS / SIOCSIFFLAGS）。
+func ifIoctl(req uint, ifr *[ifreqSize]byte) error {
+	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM|syscall.SOCK_CLOEXEC, syscall.IPPROTO_IP)
 	if err != nil {
 		return err
 	}
-	var ioctlErr error
-	err = rc.Control(func(fd uintptr) {
-		_, _, e := syscall.Syscall(syscall.SYS_IOCTL, fd, uintptr(req), uintptr(arg))
-		if e != 0 {
-			ioctlErr = e
-		}
-	})
-	if err != nil {
-		return err
+	defer syscall.Close(fd)
+	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(req), uintptr(unsafe.Pointer(&ifr[0])))
+	if errno != 0 {
+		return errno
 	}
-	return ioctlErr
+	return nil
 }
 
 // Read 读一个以太网帧（阻塞，直到有帧、出错或设备被关闭）。
@@ -130,13 +144,13 @@ func (t *linuxTap) Name() string { return t.name }
 
 func (t *linuxTap) Describe() string { return tunDevice + " " + t.name }
 
+// MTU 返回网卡 MTU。TAP 设备默认 1500。
 func (t *linuxTap) MTU() (int, error) {
-	var ifr [ifreqSize]byte
-	copy(ifr[:], t.name)
-	if err := t.ioctl(syscall.SIOCGIFMTU, unsafe.Pointer(&ifr[0])); err != nil {
+	ifi, err := net.InterfaceByName(t.name)
+	if err != nil {
 		return 0, err
 	}
-	return int(int32(binary.NativeEndian.Uint32(ifr[16:20]))), nil
+	return ifi.MTU, nil
 }
 
 func (t *linuxTap) Interface() (*net.Interface, error) {
@@ -148,20 +162,21 @@ func (t *linuxTap) Configure(vip netip.Addr, maskLen int, routes []netip.Prefix)
 	if err := validateIPv4Config(vip, maskLen); err != nil {
 		return nil, err
 	}
+	ifi, err := net.InterfaceByName(t.name)
+	if err != nil {
+		return nil, err
+	}
 	// 先启用网卡：地址要加在已启用的网卡上，内核才会为资源地址做邻居解析。
 	var ifr [ifreqSize]byte
 	copy(ifr[:], t.name)
-	if err := t.ioctl(syscall.SIOCGIFFLAGS, unsafe.Pointer(&ifr[0])); err != nil {
+	if err := ifIoctl(syscall.SIOCGIFFLAGS, &ifr); err != nil {
 		return nil, fmt.Errorf("ssllink: 读取网卡 %s 标志失败: %w", t.name, err)
 	}
 	binary.NativeEndian.PutUint16(ifr[16:18], binary.NativeEndian.Uint16(ifr[16:18])|syscall.IFF_UP)
-	if err := t.ioctl(syscall.SIOCSIFFLAGS, unsafe.Pointer(&ifr[0])); err != nil {
+	if err := ifIoctl(syscall.SIOCSIFFLAGS, &ifr); err != nil {
 		return nil, fmt.Errorf("ssllink: 启用网卡 %s 失败: %w", t.name, err)
 	}
-	if err := t.ioctl(syscall.SIOCGIFINDEX, unsafe.Pointer(&ifr[0])); err != nil {
-		return nil, fmt.Errorf("ssllink: 读取网卡 %s 索引失败: %w", t.name, err)
-	}
-	index := binary.NativeEndian.Uint32(ifr[16:20])
+	index := uint32(ifi.Index)
 
 	sock, err := openNetlink()
 	if err != nil {
@@ -267,8 +282,11 @@ func openNetlink() (*netlinkSock, error) {
 	if err := syscall.SetsockoptTimeval(fd, syscall.SOL_SOCKET, syscall.SO_RCVTIMEO, &syscall.Timeval{Sec: 5}); err != nil {
 		return nil, fmt.Errorf("ssllink: 设置 netlink 接收超时失败: %w", err)
 	}
+	// 请求内核在拒绝请求时附带原因说明（NETLINK_EXT_ACK），nlAckError 会把它
+	// 接在错误里。不支持时忽略：只是少了说明，不影响结果。
+	_ = syscall.SetsockoptInt(fd, solNetlink, netlinkExtAck, 1)
 	ok = true
-	return &netlinkSock{}, nil
+	return &netlinkSock{fd: fd}, nil
 }
 
 func (s *netlinkSock) nextSeq() uint32 {

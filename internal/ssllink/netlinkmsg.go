@@ -16,13 +16,20 @@ import (
 	"fmt"
 	"net"
 	"net/netip"
+	"strings"
 	"syscall"
 )
 
 // netlink 消息层。
 const (
 	nlmsgHdrLen = 16 // sizeof(struct nlmsghdr)
-	nlmsgError  = 2  // NLMSG_ERROR：内核对带 NLM_F_ACK 的请求的应答
+	// nlmsgError 是 NLMSG_ERROR：内核对带 NLM_F_ACK 的请求的应答。
+	nlmsgError = 2
+
+	// netlinkExtAck 是 NETLINK_EXT_ACK 套接字选项：请内核在拒绝请求时附带原因。
+	netlinkExtAck = 11
+	// solNetlink 是 netlink 套接字选项所在的协议层（SOL_NETLINK）。
+	solNetlink = 270
 
 	nlmFRequest = 0x001
 	nlmFAck     = 0x004
@@ -52,7 +59,9 @@ const (
 	rtTableMain   = 254 // RT_TABLE_MAIN
 	rtprotoStatic = 4   // RTPROT_STATIC：由管理员配置，与 `ip route add` 一致
 	rtScopeLink   = 253 // RT_SCOPE_LINK：直连，不需要下一跳
-	rtnUnicast    = 0   // RTN_UNICAST
+	// RTN_UNICAST 是 1：0 是 RTN_UNSPEC。写成 0 时内核以 EINVAL 拒绝整条路由，
+	// 而且不附带原因说明（2026-12-14 在真实内核上踩到）。
+	rtnUnicast = 1 // RTN_UNICAST
 )
 
 // nlAttr 是一条路由属性：类型 + 载荷。
@@ -139,8 +148,18 @@ func nlRouteMessage(typ uint16, seq uint32, ifIndex uint32, prefix netip.Prefix)
 	return nlMessage(typ, flags, seq, body, nlAttr{rtaDst, dst[:]}, nlAttr{rtaOif, oif})
 }
 
+// struct nlmsgerr 的长度：int error + 被应答的那条请求的 nlmsghdr。
+const nlmsgerrLen = 20
+
+// NLMSGERR_ATTR_MSG：内核在拒绝请求时附带的原因说明。只有套接字设置了
+// NETLINK_EXT_ACK 时才会带。
+const nlmsgerrMsg = 1
+
 // nlAckError 解析内核对一条带 NLM_F_ACK 的请求的应答：成功返回 nil，失败返回
 // 对应的 errno（例如已存在时是 EEXIST）。应答的序号必须与请求一致。
+//
+// 应答里带有原因说明时（套接字设置了 NETLINK_EXT_ACK），把它接在 errno 后面：
+// 内核对同一类请求会以 EINVAL 拒绝好几种不同的错误，只看编号无法区分。
 func nlAckError(msg []byte, wantSeq uint32) error {
 	if len(msg) < nlmsgHdrLen+4 {
 		return errors.New("netlink 应答过短")
@@ -151,10 +170,31 @@ func nlAckError(msg []byte, wantSeq uint32) error {
 	if seq := binary.LittleEndian.Uint32(msg[8:12]); seq != wantSeq {
 		return fmt.Errorf("netlink 应答序号 %d 与请求 %d 不符", seq, wantSeq)
 	}
-	if code := int32(binary.LittleEndian.Uint32(msg[16:20])); code != 0 {
-		return nlErrno(-code)
+	code := int32(binary.LittleEndian.Uint32(msg[16:20]))
+	if code == 0 {
+		return nil
 	}
-	return nil
+	err := error(nlErrno(-code))
+	if why := nlmsgerrText(msg); why != "" {
+		err = fmt.Errorf("%w: %s", err, why)
+	}
+	return err
+}
+
+// nlmsgerrText 返回应答里的原因说明；没有则返回空串。原因说明之后可以跟随
+// 填充和其它属性。
+func nlmsgerrText(msg []byte) string {
+	for off := nlmsgHdrLen + nlmsgerrLen; off+4 <= len(msg); {
+		n := int(binary.LittleEndian.Uint16(msg[off : off+2]))
+		if n < 4 || off+n > len(msg) {
+			break
+		}
+		if binary.LittleEndian.Uint16(msg[off+2:off+4]) == nlmsgerrMsg {
+			return strings.TrimRight(string(msg[off+4:off+n]), "\x00")
+		}
+		off += nlAttrLen(n - 4)
+	}
+	return ""
 }
 
 // nlErrno 是内核拒绝一条 netlink 请求的原因：Linux errno 编号。

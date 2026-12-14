@@ -15,11 +15,15 @@ import (
 )
 
 // on-link 的 /32 路由：不带网关，只有目的地址和出接口。
+//
+// 字节值逐项对照 linux/rtnetlink.h，不是照着实现抄的。其中容易记错的一项是
+// 路由类型：RTN_UNSPEC=0、RTN_UNICAST=1。这里曾经把类型钉成 0（与实现出自
+// 同一个错误认知，于是测试与实现互相印证通过），真实内核以 EINVAL 拒绝。
 func TestNetlinkRouteMessage(t *testing.T) {
 	got := nlRouteMessage(rtmNewRoute, 3, 7, netip.MustParsePrefix("198.51.100.9/32"))
 	want := mustHex(t,
 		"2c000000"+"1800"+"0506"+"03000000"+"00000000"+ // len, RTM_NEWROUTE, REQUEST|ACK|CREATE|EXCL, seq, pid
-			"02200000fe04fd00"+"00000000"+ // 族, dst_len=32, src_len, tos, 表=MAIN, 协议=STATIC, 作用域=LINK, 类型=UNICAST, 标志
+			"02200000fe04fd01"+"00000000"+ // 族, dst_len=32, src_len, tos, 表=MAIN, 协议=STATIC, 作用域=LINK, 类型=RTN_UNICAST(1), 标志
 			"08000100c6336409"+ // RTA_DST = 198.51.100.9
 			"0800040007000000") // RTA_OIF = 7
 	if !bytes.Equal(got, want) {
@@ -103,9 +107,10 @@ func TestNetlinkAttributePadding(t *testing.T) {
 }
 
 func TestNetlinkAckError(t *testing.T) {
+	// ack 组一条与内核等长的应答：nlmsghdr + struct nlmsgerr（errno + 原请求头）。
 	ack := func(typ uint16, seq uint32, code int32) []byte {
-		msg := make([]byte, 20)
-		binary.LittleEndian.PutUint16(msg[0:2], 20)
+		msg := make([]byte, nlmsgHdrLen+nlmsgerrLen)
+		binary.LittleEndian.PutUint16(msg[0:2], uint16(len(msg)))
 		binary.LittleEndian.PutUint16(msg[4:6], typ)
 		binary.LittleEndian.PutUint32(msg[8:12], seq)
 		binary.LittleEndian.PutUint32(msg[16:20], uint32(code))
@@ -131,5 +136,42 @@ func TestNetlinkAckError(t *testing.T) {
 	}
 	if err := nlAckError(ack(nlmsgError, 3, 0)[:10], 3); err == nil {
 		t.Fatal("过短的应答应当报错")
+	}
+}
+
+// rawAttr 组一条属性的字节（头 + 载荷 + 补齐），用来拼内核的扩展应答。
+func rawAttr(typ uint16, val []byte) []byte {
+	b := make([]byte, nlAttrLen(len(val)))
+	binary.LittleEndian.PutUint16(b[0:2], uint16(len(b)))
+	binary.LittleEndian.PutUint16(b[2:4], typ)
+	copy(b[4:], val)
+	return b
+}
+
+func TestNetlinkAckErrorCarriesKernelExplanation(t *testing.T) {
+	msg := make([]byte, nlmsgHdrLen+nlmsgerrLen)
+	binary.LittleEndian.PutUint16(msg[4:6], nlmsgError)
+	bad := int32(-22)
+	binary.LittleEndian.PutUint32(msg[16:20], uint32(bad))
+	// 一条无关的属性在前（NLMSGERR_ATTR_OFFS，u32），原因说明在后：长度不对齐、
+	// 带结束符，之后还跟着补齐和另一条属性。
+	msg = append(msg, rawAttr(2, []byte{3, 0, 0, 0})...)
+	msg = append(msg, rawAttr(nlmsgerrMsg, []byte("Nexthop device is not up\x00"))...)
+	msg = append(msg, rawAttr(4, []byte{0, 0, 0, 0})...)
+	binary.LittleEndian.PutUint16(msg[0:2], uint16(len(msg)))
+
+	err := nlAckError(msg, 0)
+	if !errors.Is(err, syscall.Errno(22)) {
+		t.Fatalf("EINVAL 应答解析为 %v，want errno 22", err)
+	}
+	if got := err.Error(); !strings.Contains(got, "Nexthop device is not up") || strings.Contains(got, "\x00") {
+		t.Fatalf("错误信息 %q 应当带上内核的原因说明，且不含结束符", got)
+	}
+
+	// 属性长度不足以放一个头：到此为止，不能越界或恐慌。
+	broken := append([]byte{}, msg[:nlmsgHdrLen+nlmsgerrLen]...)
+	broken = append(broken, 2, 0, 0, 0)
+	if err := nlAckError(broken, 0); !errors.Is(err, syscall.Errno(22)) {
+		t.Fatalf("属性损坏的应答解析为 %v，want errno 22", err)
 	}
 }
