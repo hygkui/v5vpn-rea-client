@@ -1,16 +1,18 @@
 package main
 
-// cmd/ssllink-probe — SslLink（渔翁）M1 登录探测工具。
+// cmd/ssllink-probe — SslLink（渔翁）的命令行工具，目前使用 SslLink 的唯一入口。
 //
-// 对网关发一帧登录请求，打印原始响应字节（hex dump）与解析结果，用于
-// 取得一手成功样本、校准 DecodeLoginResponse 的成功布局
-// （SSLLINK_PROTOCOL_ANALYSIS.md §7 待办）。只做登录往返：不建隧道、
-// 不改路由，读完响应即断开。
+// 它由登录探测工具发展而来，现在按参数分成几种模式：
 //
-//	go run ./cmd/ssllink-probe -addr HOST:PORT -user USER -pass PASS
+//	ssllink-probe -addr HOST:PORT -user USER                      只做登录往返，打印原始响应与解析结果
+//	ssllink-probe … -certdir DIR -tls                             登录 + TLCP 握手
+//	ssllink-probe … -certdir DIR -ping IP [-tcp HOST:PORT]        握手后经隧道发 ICMP / TCP，不需要虚拟网卡
+//	ssllink-probe … -certdir DIR -tun [-for 120s]                 建虚拟网卡、配地址与路由、跑数据面
 //
-// 与 Client.Login 的区别：这里自行完成 TCP 往返，无论解码成败都先保留
-// 原始字节——成功布局尚无一手样本对照，解码失败时样本恰恰最有价值。
+// 最后一种让系统的 ping / ssh 经本进程的隧道访问内网资源，需要管理员 / root。
+// 仅登录模式自己完成 TCP 往返，无论解析成败都先保留原始字节——解析失败时，
+// 原始样本正是最需要的证据。
+// 完整用法见 docs/ssllink-probe.md，数据面的设计决策见 docs/ssllink-dataplane.md。
 //
 // 凭据只经命令行/环境变量传入，不落盘；按 AGENTS.md 约定，不要把真实
 // 网关地址、账号或密码粘贴进 issue / PR / commit。

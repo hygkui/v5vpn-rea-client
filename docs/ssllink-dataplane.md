@@ -4,7 +4,7 @@
 
 适用范围：`internal/ssllink/framing.go`（线缆帧格式）、`dataplane.go`（转发规则）、`tap.go` 及各平台的 `tap_*.go`（设备层）、`packetdevice.go`（三层设备适配）、`upgrade.go`（TLCP 握手升级）。v5VPN / aTrust / IPsec 不在此流程内。
 
-目前只有 `cmd/ssllink-probe` 使用本包，尚未接入 `internal/service` 与 UI。
+目前只有 `cmd/ssllink-probe` 使用本包，尚未接入 `internal/service` 与 UI；工具的用法见 [`ssllink-probe.md`](ssllink-probe.md)。
 
 ---
 
@@ -114,7 +114,7 @@ SslLink 的数据面测试有一条硬规矩，来自一次误判：当时 ping 
 
 > `TestRoutePrefixes` 是一条回归守卫：登录响应解码器把地址存成 16 字节的 `net.IP`（IPv4 也是 `::ffff:a.b.c.d` 的形式），直接判 `Is4()` 会把全部 IPv4 路由当成非法项丢掉——表现为网卡上 0 条路由、数据面丢弃所有帧。测试夹具必须用与解码器一致的形状，不能用 `.To4()`「修好」。
 
-对真实网关的验证不进 CI（默认跳过，需要环境变量提供凭据）。手工步骤：以管理员 / root 身份运行 `ssllink-probe -tun …`，按 §5 的三条确认，退出后检查地址与路由已撤销。验证结果与网关地址、账号都不要写进提交、Issue 或 PR。
+对真实网关的验证不进 CI（默认跳过，需要环境变量提供凭据）。手工步骤：以管理员 / root 身份运行 `ssllink-probe -tun …`（命令见 [`ssllink-probe.md`](ssllink-probe.md) §2），按 §5 的三条确认，退出后检查地址与路由已撤销。验证结果与网关地址、账号都不要写进提交、Issue 或 PR。
 
 CI 的检查任务只跑在 Linux 上，交叉编译任务只构建主程序（`./internal/cmd`）。也就是说 Linux 设备层在 CI 里会被编译，而 Windows 设备层和 `cmd/ssllink-probe` 在 CI 里从未被编译过。设备层是按文件名分平台的，改动后要本地对全部目标平台各跑一次 `go vet`（`GOOS=… GOARCH=… CGO_ENABLED=0 go vet ./cmd/ssllink-probe/ ./internal/ssllink/`），否则某个平台的编译错误要等到有人在那台平台上构建时才会暴露。
 
@@ -129,7 +129,7 @@ CI 的检查任务只跑在 Linux 上，交叉编译任务只构建主程序（`
 - 设备层实现了 Windows 与 Linux；macOS 尚未实现（原因与做法见 §8）。
 - Linux 上的验证环境是一台不带桌面网络管理器的 Ubuntu 主机。桌面版 Linux 的网络管理器是否会接管新出现的 `tap` 网卡（例如在上面跑 DHCP），还没有在带桌面的环境里确认。
 - 证书目前来自 `-certdir` 指向的目录（`ca` / `SignCert` / `SignCertKey` / `EncCert` / `EncCertKey`），这些文件取自官方客户端的安装包。其它平台没有官方安装目录可用，接入产品时要么随应用打包，要么实现证书拉取流程（登录请求的 timesFlage 1 / 2 分支，未实现）。
-- 尚未接入 `internal/service` 与 UI，目前只能通过 `cmd/ssllink-probe` 使用。
+- 尚未接入 `internal/service` 与 UI，目前只能通过 `cmd/ssllink-probe` 使用（用法见 [`ssllink-probe.md`](ssllink-probe.md)）。
 
 ---
 
