@@ -48,9 +48,9 @@ func main() {
 	tcpTarget := flag.String("tcp", "", "M2 握手后经隧道发 TCP SYN 到 host:port，dump 任何回包（判断网关是否转发 TCP）")
 	ether := flag.Bool("ether", false, "ping/tcp 载荷前加 14 字节以太网头（测试线载荷是否为以太网帧而非裸 IP）")
 	hb := flag.Bool("hb", false, "握手后先裸发 6 字节心跳探针 15 01 01 00 01 5A（测试是否需心跳激活数据面）")
-	tunMode := flag.Bool("tun", false, "M3：开 tap0901 网卡（以太网模式）+配 VIP/资源路由+跑数据面（需管理员；Windows）")
-	tapGUID := flag.String("tapguid", "", "tap0901 适配器 NetCfgInstanceId；留空取注册表里第一个 tap0901")
-	tapList := flag.Bool("taplist", false, "列出本机 tap0901 适配器后退出")
+	tunMode := flag.Bool("tun", false, "M3：开虚拟网卡（以太网模式）+配 VIP/资源路由+跑数据面（Windows、Linux；需管理员/root 或 CAP_NET_ADMIN）")
+	tapGUID := flag.String("tapguid", "", "网卡选择器：Windows 为 tap0901 适配器 NetCfgInstanceId（留空取注册表里第一个）；Linux 为网卡名（留空自动分配）")
+	tapList := flag.Bool("taplist", false, "列出本机 tap0901 适配器后退出（仅 Windows 有预装适配器）")
 	runFor := flag.Duration("for", 0, "-tun 模式的运行时长，到时自动断开并撤销路由（默认 0=直到 Ctrl+C）")
 	flag.Parse()
 

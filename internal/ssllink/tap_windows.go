@@ -2,7 +2,8 @@
 
 package ssllink
 
-// tap_windows.go — M3 数据面设备层：tap0901（TAP-Windows 9.x）适配器。
+// tap_windows.go — 数据面的 Windows 设备层：tap0901（TAP-Windows 9.x）适配器。
+// 平台无关的契约见 tap.go；本文件只做"拿到一块二层网卡并配好地址和路由"。
 //
 // 逐条对照 fm_winsdk.dll 的 open_tun（sub_10003660，VA 0x10003660–0x10003bd7）：
 //
@@ -130,9 +131,10 @@ type TAP struct {
 	closeErr  error
 }
 
-// OpenTAP 按 NetCfgInstanceId（GUID，可带或不带花括号）打开 tap0901 适配器。
-// guid 为空时取注册表里的第一个 tap0901 适配器。需要管理员权限。
-func OpenTAP(guid string) (*TAP, error) {
+// openTAP 按 NetCfgInstanceId（GUID，可带或不带花括号）打开 tap0901 适配器，
+// guid 为空时取注册表里的第一个。只打开并确认是 TAP-Windows 驱动，不改媒体
+// 状态——对外请用 OpenTap。
+func openTAP(guid string) (*TAP, error) {
 	g := strings.TrimSpace(guid)
 	if g != "" && !strings.HasPrefix(g, "{") {
 		g = "{" + g + "}"
@@ -186,6 +188,48 @@ func OpenTAP(guid string) (*TAP, error) {
 		*e = evt
 	}
 	return t, nil
+}
+
+// *TAP 是 Windows 上的 TapDevice 实现。
+var _ TapDevice = (*TAP)(nil)
+
+// OpenTap 打开 tap0901 适配器并置为"网线连接"，返回平台无关的设备视图。
+//
+// selector 是适配器的 NetCfgInstanceId（可带或不带花括号），留空取注册表里的
+// 第一个 tap0901 适配器。适配器必须预先存在——它们随官方客户端的驱动一起
+// 安装，本包不负责创建。需要管理员权限。
+//
+// 与 Linux 的差别：这里的网卡是预先装好的、关掉句柄后仍然存在，所以多个
+// 适配器时需要选择，并且独占打开（官方客户端在运行时会被拒绝）。
+func OpenTap(selector string) (TapDevice, error) {
+	t, err := openTAP(selector)
+	if err != nil {
+		return nil, err
+	}
+	// 官方 open_tun 在配地址之前先置媒体状态（0x10003ac8）；网卡不"插网线"
+	// 协议栈不会在上面做邻居解析。
+	if err := t.SetMediaStatus(true); err != nil {
+		_ = t.Close()
+		return nil, err
+	}
+	return t, nil
+}
+
+// Name 返回连接名（如 "以太网 6"）；注册表里查不到时退回 GUID。
+func (t *TAP) Name() string {
+	if t.adapter.Name != "" {
+		return t.adapter.Name
+	}
+	return t.adapter.GUID
+}
+
+// Describe 返回适配器标识与驱动版本。
+func (t *TAP) Describe() string {
+	major, minor, patch, err := t.Version()
+	if err != nil {
+		return fmt.Sprintf("tap0901 %s", t.adapter.GUID)
+	}
+	return fmt.Sprintf("tap0901 %s 驱动 %d.%d.%d", t.adapter.GUID, major, minor, patch)
 }
 
 // Adapter 返回适配器的标识与连接名。
@@ -352,9 +396,9 @@ type TAPNetwork struct {
 //
 // 路由是 on-link 的（下一跳 0.0.0.0，只绑定接口）：资源地址被视为直连在虚拟
 // 网卡上，邻居解析由数据面的 ARP 代答完成。
-func (t *TAP) Configure(vip netip.Addr, maskLen int, routes []netip.Prefix) (*TAPNetwork, error) {
-	if !vip.Is4() || vip.Zone() != "" || maskLen < 1 || maskLen > 32 {
-		return nil, fmt.Errorf("ssllink: 非法隧道地址 %s/%d", vip, maskLen)
+func (t *TAP) Configure(vip netip.Addr, maskLen int, routes []netip.Prefix) (TapNetwork, error) {
+	if err := validateIPv4Config(vip, maskLen); err != nil {
+		return nil, err
 	}
 	ifc, err := t.Interface()
 	if err != nil {
@@ -371,7 +415,7 @@ func (t *TAP) Configure(vip netip.Addr, maskLen int, routes []netip.Prefix) (*TA
 	_ = deleteStaleRoutes(idx)
 
 	n := &TAPNetwork{}
-	fail := func(err error) (*TAPNetwork, error) {
+	fail := func(err error) (TapNetwork, error) {
 		_ = n.Close()
 		return nil, err
 	}

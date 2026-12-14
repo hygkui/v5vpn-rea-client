@@ -187,6 +187,26 @@ func TestRoutePrefixes(t *testing.T) {
 	}
 }
 
+// 上行：帧被网卡补齐到以太网最小帧长时，只取 IP 总长度以内的字节；帧里装不下
+// 整个 IP 包（被截断）时丢弃，不把残包发给网关。
+func TestUplinkTrimsEthernetPaddingAndDropsTruncated(t *testing.T) {
+	d := newTestDataPlane()
+	gw := net.HardwareAddr{0x00, 0x22, 0x33, 0x44, 0x0A, 0x0B}
+	ack := ipv4Packet(testHost, testRes, 6, nil) // 40 字节，加以太网头只有 54
+	if len(ack)+ethHeaderLen >= 60 {
+		t.Fatalf("夹具太长，测不到补齐: %d", len(ack))
+	}
+	padded := ethFrame(gw, testTAPMAC, ethTypeIPv4, append(append([]byte{}, ack...), make([]byte, 60)...))
+	payload, _ := d.uplink(padded)
+	if !bytes.Equal(payload, ack) {
+		t.Fatalf("上线的包 = % x（%d 字节），want 恰好一个 IP 包（%d 字节）", payload, len(payload), len(ack))
+	}
+	truncated := ethFrame(gw, testTAPMAC, ethTypeIPv4, ack[:len(ack)-4])
+	if payload, _ := d.uplink(truncated); payload != nil {
+		t.Fatalf("截断的包不应上线，得到 % x", payload)
+	}
+}
+
 // 上行：目的地址命中资源前缀的 IPv4 帧，去掉以太网头后上线。
 func TestUplinkStripsEthernetHeaderForMatchingIPv4(t *testing.T) {
 	d := newTestDataPlane()

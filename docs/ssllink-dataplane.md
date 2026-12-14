@@ -2,7 +2,7 @@
 
 本文记录渔翁/fisec SslLink（`internal/ssllink`）数据面的三个架构决策：线缆上的帧格式、虚拟网卡的形态、本机转发规则。这些都是**从官方客户端 `fm_winsdk.dll` 的反汇编里逐条核对出来的**，不是从其它 VPN 客户端类推的——改动前请先读完本文，文末的守卫测试会拦住走偏的实现。
 
-适用范围：`internal/ssllink/framing.go`（线缆帧格式）、`dataplane.go`（转发规则）、`tap_windows.go`（tap0901 设备层）、`upgrade.go`（TLCP 握手升级）。v5VPN / aTrust / IPsec 不在此流程内。
+适用范围：`internal/ssllink/framing.go`（线缆帧格式）、`dataplane.go`（转发规则）、`tap.go` 及各平台的 `tap_*.go`（设备层）、`packetdevice.go`（三层设备适配）、`upgrade.go`（TLCP 握手升级）。v5VPN / aTrust / IPsec 不在此流程内。
 
 目前只有 `cmd/ssllink-probe` 使用本包，尚未接入 `internal/service` 与 UI。
 
@@ -39,6 +39,10 @@
 - 隧道地址：`AddIPAddress(VIP, mask, ifIndex)`，非持久，断开时撤销；
 - 每条资源路由一条**on-link 路由**（下一跳 `0.0.0.0`，只绑定虚拟网卡）：资源地址被当作直连在虚拟网卡上，邻居解析交给 ARP 代答（见 §3）；
 - 配置前先清掉网卡上遗留的地址和资源路由——进程被强杀后它们会留在系统里，不清掉的话重新添加同名路由会报「对象已存在」。
+
+上面三条说的是 Windows 的落地方式；其它平台的差别见 §8。不变的是数据面的规则：**以太网头只存在于本进程与本机协议栈之间，从不发给网关**，隧道里永远是裸 IP 包。
+
+> Windows 还有一个自发的行为要知道：网卡一置为「已连接」，系统就在它上面跑 DHCP，得不到应答约一分钟后会自己分配一个 `169.254.x.x` 的链路本地地址（并附两条本地路由）。它们不是本项目添加的，断开后仍留在网卡上，下一次配置时会被清掉；官方客户端同样如此。排查残留时不要把它们误判成撤销失败——本项目添加的地址只有 VIP，路由只有资源路由。
 
 ---
 
@@ -101,13 +105,18 @@ SslLink 的数据面测试有一条硬规矩，来自一次误判：当时 ping 
 | `TestUpgradeTLSDataFramesCarryLengthPrefix` | `upgrade_test.go` | 握手后线上每个数据帧都带 `[u32 LE 长度]` 前缀 |
 | `TestFramedConn*` | `framing_test.go` | 开启前透传；开启后按帧读写；拒绝非法长度；超时后可续读 |
 | `TestRoutePrefixes` | `dataplane_test.go` | 登录响应里的 16 字节 `net.IP` 路由被正确识别为 IPv4 前缀 |
-| `TestUplink*` / `TestDownlinkFrames` | `dataplane_test.go` | 前缀过滤、ARP 代答布局、上行去头、下行加头 |
+| `TestUplink*` / `TestDownlinkFrames` | `dataplane_test.go` | 前缀过滤、ARP 代答布局、上行去头（并按 IP 总长截断）、下行加头 |
 | `TestSplitIP` | `dataplane_test.go` | 一条记录里的多个 IP 包按总长度切分 |
 | `TestDataPlaneRun*` | `dataplane_test.go` | 双向转发端到端（假网卡 + 真实帧格式）；任一侧结束时两侧都关闭 |
+| `TestNetlink*` | `netlinkmsg_test.go` | Linux 地址 / 路由 netlink 报文的逐字节布局与应答解析（各平台都跑） |
+| `TestL3Device*` | `packetdevice_test.go` | 三层设备适配不改变数据面行为：上行补头、下行去头、ARP 不写入 |
+| `TestTapLinuxDevice` / `TestTunLinuxDeviceL3` | `tap_linux_test.go` | 真实内核上的 Linux 设备层（需 root 或 CAP_NET_ADMIN，默认跳过） |
 
 > `TestRoutePrefixes` 是一条回归守卫：登录响应解码器把地址存成 16 字节的 `net.IP`（IPv4 也是 `::ffff:a.b.c.d` 的形式），直接判 `Is4()` 会把全部 IPv4 路由当成非法项丢掉——表现为网卡上 0 条路由、数据面丢弃所有帧。测试夹具必须用与解码器一致的形状，不能用 `.To4()`「修好」。
 
-对真实网关的验证不进 CI（默认跳过，需要环境变量提供凭据）。手工步骤：以管理员身份运行 `ssllink-probe -tun …`，按 §5 的三条确认，退出后检查地址与路由已撤销。验证结果与网关地址、账号都不要写进提交、Issue 或 PR。
+对真实网关的验证不进 CI（默认跳过，需要环境变量提供凭据）。手工步骤：以管理员 / root 身份运行 `ssllink-probe -tun …`，按 §5 的三条确认，退出后检查地址与路由已撤销。验证结果与网关地址、账号都不要写进提交、Issue 或 PR。
+
+CI 的检查任务只跑在 Linux 上，交叉编译任务只构建主程序（`./internal/cmd`）。也就是说 Linux 设备层在 CI 里会被编译，而 Windows 设备层和 `cmd/ssllink-probe` 在 CI 里从未被编译过。设备层是按文件名分平台的，改动后要本地对全部目标平台各跑一次 `go vet`（`GOOS=… GOARCH=… CGO_ENABLED=0 go vet ./cmd/ssllink-probe/ ./internal/ssllink/`），否则某个平台的编译错误要等到有人在那台平台上构建时才会暴露。
 
 ---
 
@@ -115,5 +124,45 @@ SslLink 的数据面测试有一条硬规矩，来自一次误判：当时 ping 
 
 - 只支持 IPv4 资源；IPv6 资源（邻居请求代答）未实现，IPv6 帧一律不上线。
 - 未实现 errcode=101 的批量收发模式、心跳与重协商。
-- 设备层只有 Windows 实现（依赖 tap0901 驱动，随官方客户端安装）。
+- 设备层实现了 Windows 与 Linux；macOS 尚未实现（原因与做法见 §8）。
+- 证书目前来自 `-certdir` 指向的目录（`ca` / `SignCert` / `SignCertKey` / `EncCert` / `EncCertKey`），这些文件取自官方客户端的安装包。其它平台没有官方安装目录可用，接入产品时要么随应用打包，要么实现证书拉取流程（登录请求的 timesFlage 1 / 2 分支，未实现）。
 - 尚未接入 `internal/service` 与 UI，目前只能通过 `cmd/ssllink-probe` 使用。
+
+---
+
+## 8. 跨平台：哪些与操作系统有关，哪些无关
+
+数据面分两层，跨平台的界线就在两层之间：
+
+- **转发规则**（`dataplane.go`）：与平台无关。它对照反汇编得来，各平台一字不改——线上送什么字节不取决于客户端跑在哪个系统上。
+- **设备层**（`tap_windows.go` / `tap_linux.go` / `tap_other.go`）：因操作系统而异。它只负责「拿到一块网卡、配好地址和路由、按约定的单位读写」，对外是 `tap.go` 里同一个 `TapDevice` 接口，探测工具的流程（`cmd/ssllink-probe/tun.go`）也只依赖这个接口。
+
+能这样划分的根据只有一条：线缆上是裸 IP 包，以太网头是本机封套。所以网卡是二层还是三层，网关看到的字节完全相同。
+
+| | Windows | Linux | macOS |
+|:--|:--|:--|:--|
+| 网卡 | tap0901（TAP-Windows 驱动），随官方客户端安装、预先存在；按 GUID 选择，独占打开 | `/dev/net/tun` 的 TAP，内核自带；运行时创建，关闭即销毁 | 内核只有三层 utun，没有二层 TAP |
+| 与数据面之间的帧 | 以太网帧 | 以太网帧 | 裸 IP 包，经 `packetdevice.go` 补上 / 去掉以太网头 |
+| 地址与路由 | IP Helper API（`AddIPAddress` / `CreateIpForwardEntry2`） | 内核路由 netlink（`RTM_NEWADDR` / `RTM_NEWROUTE`），不调用外部命令 | 未实现（需走路由套接字） |
+| 读写模型 | 重叠 I/O（§4） | 设备文件交给 Go 运行时轮询器，阻塞读只挂起协程 | 未实现 |
+| 断开时 | 必须显式撤销：网卡在进程退出后仍然存在 | 显式撤销；即使撤销失败，网卡销毁时地址和路由一并消失 | — |
+| 所需权限 | 管理员 | root 或 `CAP_NET_ADMIN` | root 或网络扩展授权 |
+| 验证状态 | 已对真实网关打通（§5 三条） | 协议层已对真实网关验证；设备层已通过单元测试与交叉编译，真实内核上的验证待补 | 未实现 |
+
+三个平台各自的注意点：
+
+- **Windows**：网卡预先存在，所以断开时必须自己收拾干净（§2）；同步句柄会让读写互斥（§4）；适配器上会出现系统自发分配的链路本地地址（§2）。
+- **Linux**：网卡随文件描述符存在，进程被强杀也不会留下残留，不需要照搬 Windows 的清理逻辑。代价是每次都创建新网卡，没有「选择哪一块」的问题，`OpenTap` 的参数在这里是网卡名（留空由内核分配）。权限不足时返回带 `EPERM` 的错误。
+- **macOS**：内核不提供二层 TAP，不能照搬。但不需要另一套数据面：`packetdevice.go` 在设备边界补上和去掉以太网头，三层设备上没有 ARP，资源路由按直连处理。剩下的工作是 utun 的打开与地址 / 路由配置（路由套接字），以及提权方式；在没有 macOS 环境验证之前不提交这部分代码。
+
+> **反面案例：调用 `ip` / `ifconfig` 配置地址。** 最小系统、容器和受控环境里不一定装了这些命令，从桌面启动的进程也未必找得到 `/usr/sbin`。Linux 设备层直接与内核的 netlink 接口对话。
+>
+> 守卫：`netlinkmsg_test.go` 逐字节钉住地址、路由报文与应答解析。
+>
+> **反面案例：把「没有权限」当成「平台不支持」（或反过来）。** 前者应提示用户提权后重试，后者只能提示不支持；混在一起会让不支持的平台白白重试，或让有权限问题的用户以为换了系统才能用。
+>
+> 守卫：`tap_other.go` 在没有设备实现的平台返回 `ErrUnsupportedPlatform`，权限不足则返回带 `EPERM` 的错误，两者不是同一个值。
+>
+> **反面案例：为三层设备另写一套数据面。** 两套转发规则会各自漂移，而其中一套永远得不到反汇编的对照。
+>
+> 守卫：`packetdevice_test.go` 断言适配后的上行帧被同一个 `DataPlane` 原样接受、下行的裸 IP 包原样写入。真实内核上的对应检查是 `TestTunLinuxDeviceL3`，需要特权环境才能启用（默认跳过）。

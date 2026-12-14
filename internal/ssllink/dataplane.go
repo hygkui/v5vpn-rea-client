@@ -1,6 +1,6 @@
 package ssllink
 
-// dataplane.go — M3 数据面：tap0901 以太网帧 ↔ TLCP 数据帧。
+// dataplane.go — M3 数据面：虚拟网卡的以太网帧 ↔ TLCP 数据帧。
 //
 // 这是 fm_winsdk.dll 里 OpenVPN 移植版 forward 循环的等价实现，行为逐条对照
 // 反汇编（VA 见各函数注释；笔记 notes/fm_winsdk-login-protocol.md §6）：
@@ -31,6 +31,9 @@ package ssllink
 // 未实现（官方有、本包暂不支持）：IPv6 资源（邻居请求代答 sub_10004af0）、
 // iplayer 端口级过滤（登录 cmd=0x13 路径）、errcode=101 的批量收发模式。
 // IPv6 帧目前一律不上线。
+//
+// 本文件与平台无关，各平台一字不改；帧由哪块网卡提供见 tap.go，内核只有
+// 三层设备的平台经 packetdevice.go 适配。
 
 import (
 	"context"
@@ -209,7 +212,13 @@ func (d *DataPlane) uplink(frame []byte) (payload, reply []byte) {
 	return nil, nil
 }
 
-// ipv4Payload 在帧的以太网头后是完整的 IPv4 包时返回去掉以太网头的部分。
+// ipv4Payload 在帧的以太网头后是完整的 IPv4 包时，返回恰好一个 IP 包长度的部分。
+//
+// 按 IP 头里的总长度截断，而不是一直取到帧尾：网卡驱动可能把短帧补齐到以太网
+// 最小帧长（60 字节），补齐的字节不属于 IP 包，不应发给网关。这一点与平台和
+// 驱动有关，所以在这里统一处理，不依赖某一台机器的实测行为。
+//
+// 总长度小于 IP 头长度，或超出了帧里实际有的字节（包被截断）时返回 nil。
 func ipv4Payload(frame []byte) []byte {
 	if len(frame) <= ethHeaderLen || frame[ethHeaderLen]>>4 != 4 {
 		return nil
@@ -218,7 +227,11 @@ func ipv4Payload(frame []byte) []byte {
 	if ihl < ipv4HeaderLen || len(frame) < ethHeaderLen+ihl {
 		return nil
 	}
-	return frame[ethHeaderLen:]
+	total := int(binary.BigEndian.Uint16(frame[ethHeaderLen+2 : ethHeaderLen+4]))
+	if total < ihl || len(frame) < ethHeaderLen+total {
+		return nil
+	}
+	return frame[ethHeaderLen : ethHeaderLen+total]
 }
 
 // ipv4Dst 返回帧中 IPv4 包的目的地址。目的地址在 IP 头的固定偏移 16，
