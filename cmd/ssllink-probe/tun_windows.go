@@ -2,22 +2,47 @@
 
 package main
 
-// tun_windows.go — probe -tun：M3 数据面落地（需管理员）。
-// 登录+TLCP 握手后开 tap0901、配置 TUN(裸IP)+媒体Up、netsh 设 VIP/路由，
-// 然后双向泵 TAP↔TLCP。之后 OS 的 ssh/ping 经路由走隧道。
+// tun_windows.go — probe -tun：M3 数据面端到端落地（需管理员）。
+//
+// 登录 + TLCP 握手后打开 tap0901（以太网模式）、置媒体 Up、配置 VIP 与资源
+// 路由，然后跑数据面；之后系统的 ping/ssh 经资源路由走**本进程**的隧道。
+// 退出（到时或隧道断开）时撤销路由与地址。周期性打印数据面计数，用来确认
+// 流量确实经过本进程（对照实验：官方客户端开着时通不算数）。
 
 import (
 	"context"
 	"fmt"
+	"io"
 	"net"
+	"net/netip"
 	"os"
-	"os/exec"
+	"os/signal"
 	"time"
 
 	"github.com/hygkui/v5vpn-rea-client/internal/ssllink"
 )
 
-func runTAPFlow(addr, user, pass, certDir string, insecure bool, timeout time.Duration, loginType uint32, mac, guid, tapName string) {
+// listTAPs 实现 -taplist：列出本机 tap0901 适配器。
+func listTAPs() {
+	adapters, err := ssllink.ListTAPAdapters()
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
+	}
+	if len(adapters) == 0 {
+		fmt.Println("未找到 tap0901 适配器")
+		return
+	}
+	for i, a := range adapters {
+		name := a.Name
+		if name == "" {
+			name = "(未命名)"
+		}
+		fmt.Printf("#%d %s  %q\n", i, a.GUID, name)
+	}
+}
+
+func runTAPFlow(addr, user, pass, certDir string, insecure bool, timeout time.Duration, loginType uint32, mac, guid string, runFor time.Duration) {
 	if certDir == "" {
 		fmt.Fprintln(os.Stderr, "-tun 需要 -certdir")
 		os.Exit(2)
@@ -30,16 +55,18 @@ func runTAPFlow(addr, user, pass, certDir string, insecure bool, timeout time.Du
 	port := 0
 	fmt.Sscanf(portStr, "%d", &port)
 	c := ssllink.NewClient(ssllink.Config{Host: host, Port: port, LoginType: loginType, MACList: mac, ReadTimeout: timeout})
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
 
-	resp, conn, err := c.LoginWithConn(ctx, user, pass)
+	resp, conn, err := c.LoginWithConn(context.Background(), user, pass)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "登录失败: %v\n", err)
 		os.Exit(1)
 	}
 	defer conn.Close()
+	vip, _ := netip.AddrFromSlice(resp.VIP)
 	fmt.Printf("M1 登录成功: VIP=%s/%d 路由 %d 条\n", resp.VIP, resp.MaskLen, len(resp.Routes))
+	for i, rt := range resp.Routes {
+		fmt.Printf("  资源路由 #%d %s/%d\n", i, rt.IP, rt.PrefixLen)
+	}
 
 	sign, err := ssllink.LoadCertificate(certDir+"/SignCert", certDir+"/SignCertKey")
 	if err != nil {
@@ -56,7 +83,9 @@ func runTAPFlow(addr, user, pass, certDir string, insecure bool, timeout time.Du
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(2)
 	}
-	tc, err := ssllink.UpgradeTLS(ctx, conn, sign, enc, roots, insecure)
+	handshakeCtx, cancelHandshake := context.WithTimeout(context.Background(), timeout+15*time.Second)
+	tc, err := ssllink.UpgradeTLS(handshakeCtx, conn, sign, enc, roots, insecure)
+	cancelHandshake()
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
@@ -64,52 +93,82 @@ func runTAPFlow(addr, user, pass, certDir string, insecure bool, timeout time.Du
 	defer tc.Close()
 	fmt.Println("M2 TLCP 握手成功")
 
+	// M3：开网卡（以太网模式）、媒体 Up、配地址与 on-link 资源路由。
 	tap, err := ssllink.OpenTAP(guid)
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
 	defer tap.Close()
-	mask := net.CIDRMask(resp.MaskLen, 32)
-	network := resp.VIP.Mask(mask)
-	if err := tap.ConfigTun(resp.VIP, network, mask); err != nil {
-		fmt.Fprintf(os.Stderr, "%v\n", err)
-		os.Exit(1)
-	}
+	major, minor, patch, _ := tap.Version()
+	mtu, _ := tap.MTU()
 	if err := tap.SetMediaStatus(true); err != nil {
 		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
-	macAddr, _ := tap.MAC()
-	mtu, _ := tap.MTU()
-	fmt.Printf("TAP 已开: MAC=%s MTU=%d TUN(裸IP)模式 Up\n", macAddr, mtu)
-
-	iface, err := net.InterfaceByName(tapName)
+	prefixes := ssllink.ResourcePrefixes(resp.Routes)
+	netcfg, err := tap.Configure(vip, resp.MaskLen, prefixes)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "找不到网卡 %s: %v\n", tapName, err)
+		fmt.Fprintf(os.Stderr, "%v\n", err)
 		os.Exit(1)
 	}
-	idx := iface.Index
-	// 设 VIP（管理员）。netsh/route 掩码须点分十进制（net.IP(mask).String()）。
-	runCmd("netsh", "interface", "ipv4", "set", "address", fmt.Sprintf("%d", idx), "static", resp.VIP.String(), net.IP(mask).String())
-	// 加资源路由（管理员），nexthop 用登录下发值（与官方 ADD %s/%d %s IF %d 一致）。
-	for _, rt := range resp.Routes {
-		m := net.CIDRMask(rt.PrefixLen, 32)
-		runCmd("route", "add", rt.IP.String(), "mask", net.IP(m).String(), rt.NextHop, "if", fmt.Sprintf("%d", idx))
-	}
-	fmt.Printf("VIP/路由已设 (ifIndex=%d)。现在可测试: ssh boat / ping 172.21.135.9\n", idx)
-	fmt.Println("开始双向泵 TAP↔TLCP（Ctrl+C 退出）...")
-
-	if err := ssllink.PumpDataPlane(ctx, tap, tc); err != nil {
-		fmt.Fprintf(os.Stderr, "数据面结束: %v\n", err)
-	}
-}
-
-func runCmd(name string, args ...string) {
-	out, err := exec.Command(name, args...).CombinedOutput()
+	ifc, err := tap.Interface()
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "  [cmd %s %v 失败: %v] %s\n", name, args, err, out)
-	} else {
-		fmt.Printf("  [cmd ok] %s %v\n", name, args)
+		netcfg.Close()
+		fmt.Fprintf(os.Stderr, "%v\n", err)
+		os.Exit(1)
 	}
+	fmt.Printf("TAP 已开: %s 驱动 %d.%d.%d MTU=%d MAC=%s ifIndex=%d（以太网模式，Up）\n",
+		tap.Adapter().GUID, major, minor, patch, mtu, ifc.HardwareAddr, ifc.Index)
+	fmt.Printf("VIP %s/%d 与 %d 条资源路由已配置。现在可测试: ping <资源IP> / ssh <资源>\n", vip, resp.MaskLen, len(prefixes))
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	if runFor > 0 {
+		ctx, cancel = context.WithTimeout(context.Background(), runFor)
+		defer cancel()
+		fmt.Printf("数据面将运行 %v 后自动断开。\n", runFor)
+	} else {
+		// Ctrl+C 正常断开（撤销路由与地址）。
+		go func() {
+			sig := make(chan os.Signal, 1)
+			signal.Notify(sig, os.Interrupt)
+			<-sig
+			cancel()
+		}()
+	}
+
+	dp := ssllink.NewDataPlane(ssllink.DataPlaneConfig{Routes: prefixes, TAPMAC: ifc.HardwareAddr})
+	go func() {
+		tk := time.NewTicker(2 * time.Second)
+		defer tk.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-tk.C:
+				s := dp.Stats()
+				fmt.Printf("数据面: 上行 %d  下行 %d  ARP代答 %d  丢弃 %d\n", s.Uplink, s.Downlink, s.ARPReplies, s.Dropped)
+			}
+		}
+	}()
+
+	// 分段计时：网卡读 → 隧道写 → 隧道读 → 网卡写，用来定位时延。
+	tapIO, tunnel := io.ReadWriter(tap), net.Conn(tc)
+	if traceEnabled() {
+		start := time.Now()
+		tapIO = &tapSide{ReadWriter: tap, start: start}
+		tunnel = &tunnelSide{Conn: tc, start: start}
+	}
+	err = dp.Run(ctx, tapIO, tunnel)
+	s := dp.Stats()
+	fmt.Printf("数据面结束: %v（累计 上行 %d  下行 %d  ARP代答 %d  丢弃 %d）\n", err, s.Uplink, s.Downlink, s.ARPReplies, s.Dropped)
+	if cerr := netcfg.Close(); cerr != nil && err == nil {
+		err = cerr
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "断开清理: %v\n", err)
+		os.Exit(1)
+	}
+	fmt.Println("已断开：路由与地址已撤销。")
 }

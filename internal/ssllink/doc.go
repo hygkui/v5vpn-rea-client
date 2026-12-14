@@ -1,5 +1,6 @@
-// Package ssllink implements the 渔翁/fisec SslLink SSL VPN control-plane
-// protocol as a client.
+// Package ssllink implements the 渔翁/fisec SslLink SSL VPN as a client:
+// the login round trip (M1), the TLCP handshake upgrade (M2) and the TAP
+// data plane (M3).
 //
 // This package is deliberately self-contained: it must not import
 // internal/protocol or internal/atrust, which belong to the other gateway
@@ -15,17 +16,23 @@
 // gateway answered errcode=1 instead of closing, proving the framing).
 //
 // 与 v5vpn/aTrust 最大的形态差异：登录不走 HTTPS，而是先在**明文 TCP** 上
-// 交换二进制命令帧；认证成功后才在同一 socket 上升级 GMSSL（TLCP 形态）
-// 承载数据面。本包第一阶段只实现登录往返（M1）：
+// 交换二进制命令帧；认证成功后在同一 socket 上升级 GMSSL（TLCP 形态）承载
+// 数据面。三个阶段各对应一层：
 //
-//	C→S  [u32 cmd=5][u32 body_len][logintype][timesFlage]
-//	     [user_len user][密码编码(按 logintype)]["@F12" 02 01][mac_len mac]
-//	S→C  [u32 LE len][errcode][成功时: masklen vip[16] route_count routes…]
+//	M1 登录   wire.go      明文 TCP 上的命令帧
+//	          C→S  [u32 cmd=5][u32 body_len][logintype][timesFlage]
+//	               [user_len user][密码编码(按 logintype)]["@F12" 02 01][mac_len mac]
+//	          S→C  [u32 LE len][errcode][成功时: masklen vip[16] route_count routes…]
+//	M2 握手   upgrade.go   同一 socket 上做 TLCP 握手（国密签名/加密双证书）
+//	M3 数据面  framing.go / dataplane.go / tap_windows.go
+//	               握手之后线缆上每帧 = [u32 LE 记录长度][TLCP 应用数据记录]；
+//	               网卡是以太网模式的 tap0901，隧道里跑的是去掉以太网头的裸 IP 包。
+//	               设计决策与反面案例见 docs/ssllink-dataplane.md
 //
-// Not implemented yet, by design (see SSLLINK_PROTOCOL_ANALYSIS.md §7):
-// the GMSSL handshake upgrade (M2), the TAP data plane (M3), the cert-pull
-// flow (timesFlage 1/2), and the side-band control protocols
-// (QR=0x0D / fmauthplat=0x0F / radius=0x14).
+// Not implemented yet, by design: the cert-pull flow (timesFlage 1/2), the
+// side-band control protocols (QR=0x0D / fmauthplat=0x0F / radius=0x14),
+// IPv6 resources, the batch mode of errcode=101, heartbeat/renegotiation,
+// and the wiring into internal/service + UI（目前只有 cmd/ssllink-probe 用到本包）.
 //
 // 全部字段小端。成功响应布局已用一手真实样本校准（2026-12-14 实测：
 // 首 u32=3 而非 0、路由 ip[16] 无 unknown u32、尾部 u32+32B SM9 random）；

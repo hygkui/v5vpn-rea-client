@@ -65,6 +65,9 @@ func LoadCAPool(caFile string) (*smx509.CertPool, error) {
 // UpgradeTLS 在登录用过的同一连接上升级 TLCP。sign/enc 为客户端签名/加密
 // 证书对（网关 CertificateRequest 要求客户端身份认证）；roots 为验证服务端
 // 证书的根池；insecure=true 跳过服务端证书验证（仅调试）。握手在返回前完成。
+//
+// 握手是裸 TLCP 记录；握手成功后启用数据面成帧（framing.go）：之后每次
+// Write 发出 [u32 LE 记录长度][TLCP 记录]，每次 Read 去掉前缀。
 func UpgradeTLS(ctx context.Context, conn net.Conn, sign, enc tlcp.Certificate, roots *smx509.CertPool, insecure bool) (*tlcp.Conn, error) {
 	cfg := &tlcp.Config{
 		Certificates:       []tlcp.Certificate{sign, enc},
@@ -74,11 +77,13 @@ func UpgradeTLS(ctx context.Context, conn net.Conn, sign, enc tlcp.Certificate, 
 		MaxVersion:         tlcp.VersionTLCP,
 		InsecureSkipVerify: insecure,
 	}
-	tc := tlcp.Client(conn, cfg)
+	fc := newFramedConn(conn)
+	tc := tlcp.Client(fc, cfg)
 	if err := tc.HandshakeContext(ctx); err != nil {
 		return nil, fmt.Errorf("ssllink: TLCP 握手失败: %w", err)
 	}
 	// 清掉登录阶段遗留的读写 deadline：数据面是长连接，超时由调用方控制。
 	_ = tc.SetDeadline(time.Time{})
+	fc.enableFraming()
 	return tc, nil
 }
