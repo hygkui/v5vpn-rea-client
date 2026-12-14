@@ -44,6 +44,13 @@ func main() {
 	tlsMode := flag.Bool("tls", false, "登录后用 gotlcp 完成完整 TLCP 握手（M2），需 -certdir 指向渔翁 pem 目录")
 	certDir := flag.String("certdir", "", "渔翁证书目录（含 ca/SignCert/SignCertKey/EncCert/EncCertKey）")
 	insecure := flag.Bool("insecure", false, "TLCP 跳过服务端证书验证（仅调试）")
+	pingTarget := flag.String("ping", "", "M2 握手后经隧道发 ICMP echo request 到该 IP，验证数据面转发（M3 去风险，无需 TAP/管理员）")
+	tcpTarget := flag.String("tcp", "", "M2 握手后经隧道发 TCP SYN 到 host:port，dump 任何回包（判断网关是否转发 TCP）")
+	ether := flag.Bool("ether", false, "ping/tcp 载荷前加 14 字节以太网头（测试线载荷是否为以太网帧而非裸 IP）")
+	hb := flag.Bool("hb", false, "握手后先裸发 6 字节心跳探针 15 01 01 00 01 5A（测试是否需心跳激活数据面）")
+	tunMode := flag.Bool("tun", false, "M3：开 tap0901 网卡+设 VIP/路由+双向泵（需管理员；Windows）")
+	tapGUID := flag.String("tapguid", "{5E4A056C-B908-4CC6-A22D-C89359481FB0}", "tap0901 适配器 NetCfgInstanceId（默认以太网5）")
+	tapName := flag.String("tapname", "以太网 5", "tap0901 适配器连接名（用于 netsh/路由 ifIndex）")
 	flag.Parse()
 
 	if *addr == "" || *user == "" {
@@ -60,8 +67,12 @@ func main() {
 		os.Exit(2)
 	}
 
-	if *tlsMode {
-		runTLSFlow(*addr, *user, password, *certDir, *insecure, *timeout, uint32(*loginType), *mac)
+	if *tunMode {
+		runTAPFlow(*addr, *user, password, *certDir, *insecure, *timeout, uint32(*loginType), *mac, *tapGUID, *tapName)
+		return
+	}
+	if *tlsMode || *pingTarget != "" || *tcpTarget != "" {
+		runTLSFlow(*addr, *user, password, *certDir, *insecure, *timeout, uint32(*loginType), *mac, *pingTarget, *tcpTarget, *ether, *hb)
 		return
 	}
 
@@ -130,8 +141,8 @@ func main() {
 }
 
 // runTLSFlow 走库路径完成 M1 登录 + M2 完整 TLCP 握手（gotlcp），报告握手
-// 结果与协商参数。不接 TAP 数据面（M3），仅验证加密通道能否建立。
-func runTLSFlow(addr, user, pass, certDir string, insecure bool, timeout time.Duration, loginType uint32, mac string) {
+// 结果与协商参数。pingTarget/tcpTarget 非空时再经隧道发包验证数据面（M3 去风险）。
+func runTLSFlow(addr, user, pass, certDir string, insecure bool, timeout time.Duration, loginType uint32, mac, pingTarget, tcpTarget string, ether, hb bool) {
 	if certDir == "" {
 		fmt.Fprintln(os.Stderr, "-tls 需要 -certdir 指向渔翁 pem 目录")
 		os.Exit(2)
@@ -185,7 +196,252 @@ func runTLSFlow(addr, user, pass, certDir string, insecure bool, timeout time.Du
 	for i, pc := range st.PeerCertificates {
 		fmt.Printf("  对端证书 #%d: subject=%q issuer=%q\n", i, pc.Subject.CommonName, pc.Issuer.CommonName)
 	}
-	fmt.Println("M2 完成：加密通道已建立（尚未接 TAP 数据面 M3）")
+	fmt.Println("M2 完成：加密通道已建立")
+
+	if hb {
+		// 裸发心跳探针（绕过 TLCP 记录加密，与官方 TUN 写线程一致）。
+		probe := []byte{0x15, 0x01, 0x01, 0x00, 0x01, 0x5A}
+		_ = conn.SetWriteDeadline(time.Now().Add(timeout))
+		if _, err := conn.Write(probe); err != nil {
+			fmt.Fprintf(os.Stderr, "心跳探针发送失败: %v\n", err)
+		} else {
+			fmt.Println("已裸发心跳探针 15 01 01 00 01 5A")
+		}
+	}
+
+	if pingTarget != "" {
+		src := resp.VIP
+		dst := net.ParseIP(pingTarget)
+		if src == nil || dst == nil {
+			fmt.Fprintf(os.Stderr, "非法 ping 地址: VIP=%s target=%q\n", src, pingTarget)
+			os.Exit(2)
+		}
+		pingOverTLCP(tc, src, dst, 4, timeout, ether)
+	}
+	if tcpTarget != "" {
+		tcpProbeOverTLCP(tc, resp.VIP, tcpTarget, timeout, ether)
+	}
+}
+
+// wrapEther 给裸 IP 包前置 14 字节以太网头（dst/src MAC + ethertype 0x0800），
+// 用于测试线载荷是否为以太网帧（tap0901 dev tap 模式）。
+func wrapEther(ip []byte) []byte {
+	eth := make([]byte, 14+len(ip))
+	copy(eth[0:6], []byte{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF})  // dst MAC 广播
+	copy(eth[6:12], []byte{0x00, 0xFF, 0x5E, 0x4A, 0x05, 0x6C}) // src MAC = 以太网5 TAP
+	eth[12], eth[13] = 0x08, 0x00                               // IPv4
+	copy(eth[14:], ip)
+	return eth
+}
+
+// tcpProbeOverTLCP 经 TLCP 发 TCP SYN 到 host:port，dump 任何回包（SYN-ACK/RST
+// 或 ICMP 不可达）。用于判断网关数据面是否转发 TCP（ICMP 可能被目标防火墙丢弃）。
+func tcpProbeOverTLCP(tc net.Conn, src net.IP, target string, timeout time.Duration, ether bool) {
+	host, portStr, err := net.SplitHostPort(target)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "非法 -tcp 目标 %q: %v\n", target, err)
+		return
+	}
+	dst := net.ParseIP(host)
+	if dst == nil {
+		fmt.Fprintf(os.Stderr, "-tcp 主机须为 IP 字面量: %q\n", host)
+		return
+	}
+	port, _ := strconv.Atoi(portStr)
+	fmt.Printf("\n== M3 数据面验证：TCP SYN %s → %s:%d（经 TLCP）==\n", src, dst, port)
+	pkt := buildTCPSyn(src, dst, uint16(port), 40000+uint16(os.Getpid()%10000))
+	if ether {
+		pkt = wrapEther(pkt)
+	}
+	_ = tc.SetWriteDeadline(time.Now().Add(timeout))
+	if _, err := tc.Write(pkt); err != nil {
+		fmt.Fprintf(os.Stderr, "发送失败: %v\n", err)
+		return
+	}
+	_ = tc.SetReadDeadline(time.Now().Add(timeout))
+	buf := make([]byte, 65536)
+	for {
+		n, err := tc.Read(buf)
+		if err != nil {
+			fmt.Printf("无回包: %v\n", err)
+			return
+		}
+		off := 0
+		for off+20 <= n {
+			b := buf[off:n]
+			if b[0]>>4 != 4 {
+				break
+			}
+			ihl := int(b[0]&0x0F) * 4
+			total := int(binary.BigEndian.Uint16(b[2:4]))
+			if ihl < 20 || total < ihl || off+total > n {
+				break
+			}
+			p := b[:total]
+			fmt.Printf("  [回包 %s → %s proto=%d len=%d]\n", net.IP(p[12:16]), net.IP(p[16:20]), p[9], total)
+			if p[9] == 6 && total >= ihl+20 { // TCP
+				t := p[ihl:]
+				flags := t[13]
+				fmt.Printf("  [TCP sport=%d dport=%d flags=0x%02x (SYN=%v ACK=%v RST=%v)]\n",
+					binary.BigEndian.Uint16(t[0:2]), binary.BigEndian.Uint16(t[2:4]), flags,
+					flags&0x02 != 0, flags&0x10 != 0, flags&0x04 != 0)
+			}
+			off += total
+		}
+	}
+}
+
+// buildTCPSyn 构造 IPv4+TCP SYN 裸包（无选项，20B TCP 头）。
+func buildTCPSyn(src, dst net.IP, dport, sport uint16) []byte {
+	tcp := make([]byte, 20)
+	binary.BigEndian.PutUint16(tcp[0:2], sport)
+	binary.BigEndian.PutUint16(tcp[2:4], dport)
+	binary.BigEndian.PutUint32(tcp[4:8], 1000) // seq
+	tcp[12] = 0x50                             // data offset=5
+	tcp[13] = 0x02                             // SYN
+	binary.BigEndian.PutUint16(tcp[14:16], 65535)
+	// TCP 校验和（含伪首部）
+	pseudo := make([]byte, 12+len(tcp))
+	copy(pseudo[0:4], src.To4())
+	copy(pseudo[4:8], dst.To4())
+	pseudo[9] = 6
+	binary.BigEndian.PutUint16(pseudo[10:12], uint16(len(tcp)))
+	copy(pseudo[12:], tcp)
+	binary.BigEndian.PutUint16(tcp[16:18], inetChecksum(pseudo))
+
+	total := 20 + len(tcp)
+	ip := make([]byte, total)
+	ip[0] = 0x45
+	binary.BigEndian.PutUint16(ip[2:4], uint16(total))
+	binary.BigEndian.PutUint16(ip[4:6], sport)
+	ip[8] = 64
+	ip[9] = 6 // TCP
+	copy(ip[12:16], src.To4())
+	copy(ip[16:20], dst.To4())
+	binary.BigEndian.PutUint16(ip[10:12], inetChecksum(ip[:20]))
+	copy(ip[20:], tcp)
+	return ip
+}
+
+// pingOverTLCP 经 TLCP 应用数据通道发 ICMP echo request（裸 IP 包），读回
+// echo reply 验证网关数据面转发。这是 M3 的去风险实验：不接 TAP、不改路由、
+// 不需管理员——只证明"裸 IP 包经 tlcp.Conn 往返网关"成立（fm_winsdk §6：
+// TUN 读→ssl_encrypt→上线；读线程→ssl_decrypt→裸 IP 写 TUN）。
+func pingOverTLCP(tc net.Conn, src, dst net.IP, count int, timeout time.Duration, ether bool) {
+	fmt.Printf("\n== M3 数据面验证：ICMP %s → %s（经 TLCP，%d 次，ether=%v）==\n", src, dst, count, ether)
+	id := uint16(os.Getpid() & 0xFFFF)
+	payload := []byte("ssllink-probe-m3-icmp-0123456789")
+	received := 0
+	for seq := 1; seq <= count; seq++ {
+		pkt := buildICMPEcho(src, dst, id, uint16(seq), payload)
+		if ether {
+			pkt = wrapEther(pkt)
+		}
+		_ = tc.SetWriteDeadline(time.Now().Add(timeout))
+		if _, err := tc.Write(pkt); err != nil {
+			fmt.Fprintf(os.Stderr, "  #%d 发送失败: %v\n", seq, err)
+			return
+		}
+		_ = tc.SetReadDeadline(time.Now().Add(timeout))
+		reply, rtt, err := readICMPReply(tc, id, uint16(seq), dst)
+		if err != nil {
+			fmt.Printf("  #%d 无回复: %v\n", seq, err)
+			continue
+		}
+		received++
+		fmt.Printf("  #%d 回复来自 %s rtt=%v\n", seq, reply, rtt.Round(time.Millisecond))
+	}
+	fmt.Printf("\nICMP 结果: %d/%d 收到回复\n", received, count)
+	if received > 0 {
+		fmt.Println("✓ M3 数据面成立：网关经 TLCP 转发裸 IP 包，目标可达！")
+	} else {
+		fmt.Println("✗ 未收到回复：检查目标是否在线、路由是否覆盖、VIP 是否被网关接受")
+	}
+}
+
+// readICMPReply 从 TLCP 连接读裸 IP 包，寻找匹配 id/seq 的 ICMP echo reply
+// （type=0）。可能收到其它包（网关流量），逐个跳过直到匹配或超时。
+func readICMPReply(tc net.Conn, id, seq uint16, wantSrc net.IP) (net.IP, time.Duration, error) {
+	start := time.Now()
+	buf := make([]byte, 65536)
+	for {
+		n, err := tc.Read(buf)
+		if err != nil {
+			return nil, 0, err
+		}
+		// 若回包带 14 字节以太网头（ethertype 0x0800），先剥离。
+		data := buf[:n]
+		if n >= 14 && data[0]>>4 != 4 && data[12] == 0x08 && data[13] == 0x00 {
+			fmt.Printf("    [回包带以太网头，剥离 14B]\n")
+			data = data[14:]
+		}
+		// 一次 Read 可能含多个 IP 包（TLS 流），按 IP 总长逐个切分。
+		off := 0
+		for off+20 <= len(data) {
+			b := data[off:]
+			if b[0]>>4 != 4 {
+				break
+			}
+			ihl := int(b[0]&0x0F) * 4
+			total := int(binary.BigEndian.Uint16(b[2:4]))
+			if ihl < 20 || total < ihl || off+total > len(data) {
+				break
+			}
+			ipPkt := b[:total]
+			srcIP := net.IP(ipPkt[12:16])
+			dstIP := net.IP(ipPkt[16:20])
+			fmt.Printf("    [收到 IP 包 %s → %s proto=%d len=%d]\n", srcIP, dstIP, ipPkt[9], total)
+			if ipPkt[9] == 1 && total >= ihl+8 { // ICMP
+				icmp := ipPkt[ihl:]
+				fmt.Printf("    [ICMP type=%d code=%d id=%d seq=%d]\n", icmp[0], icmp[1],
+					binary.BigEndian.Uint16(icmp[4:6]), binary.BigEndian.Uint16(icmp[6:8]))
+				if icmp[0] == 0 && icmp[1] == 0 &&
+					binary.BigEndian.Uint16(icmp[4:6]) == id &&
+					binary.BigEndian.Uint16(icmp[6:8]) == seq {
+					return srcIP, time.Since(start), nil
+				}
+			}
+			off += total
+		}
+	}
+}
+
+// buildICMPEcho 构造 IPv4+ICMP echo request 裸包（src→dst）。
+func buildICMPEcho(src, dst net.IP, id, seq uint16, payload []byte) []byte {
+	icmp := make([]byte, 8+len(payload))
+	icmp[0], icmp[1] = 8, 0 // echo request
+	binary.BigEndian.PutUint16(icmp[4:6], id)
+	binary.BigEndian.PutUint16(icmp[6:8], seq)
+	copy(icmp[8:], payload)
+	binary.BigEndian.PutUint16(icmp[2:4], inetChecksum(icmp))
+
+	total := 20 + len(icmp)
+	ip := make([]byte, total)
+	ip[0] = 0x45 // IPv4, IHL=5
+	binary.BigEndian.PutUint16(ip[2:4], uint16(total))
+	binary.BigEndian.PutUint16(ip[4:6], id)
+	ip[8] = 64 // TTL
+	ip[9] = 1  // ICMP
+	copy(ip[12:16], src.To4())
+	copy(ip[16:20], dst.To4())
+	binary.BigEndian.PutUint16(ip[10:12], inetChecksum(ip[:20]))
+	copy(ip[20:], icmp)
+	return ip
+}
+
+// inetChecksum 标准 Internet 校验和（RFC 1071）。
+func inetChecksum(b []byte) uint16 {
+	var sum uint32
+	for i := 0; i+1 < len(b); i += 2 {
+		sum += uint32(b[i])<<8 | uint32(b[i+1])
+	}
+	if len(b)%2 == 1 {
+		sum += uint32(b[len(b)-1]) << 8
+	}
+	for sum>>16 != 0 {
+		sum = (sum & 0xFFFF) + (sum >> 16)
+	}
+	return ^uint16(sum)
 }
 
 // buildClientHello 按 fmssl-transport 笔记 §4 逐字节构造标准 TLCP ClientHello：

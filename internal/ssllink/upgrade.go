@@ -17,6 +17,7 @@ import (
 	"fmt"
 	"net"
 	"os"
+	"time"
 
 	"gitee.com/Trisia/gotlcp/tlcp"
 	"github.com/emmansun/gmsm/sm2"
@@ -77,5 +78,7 @@ func UpgradeTLS(ctx context.Context, conn net.Conn, sign, enc tlcp.Certificate, 
 	if err := tc.HandshakeContext(ctx); err != nil {
 		return nil, fmt.Errorf("ssllink: TLCP 握手失败: %w", err)
 	}
+	// 清掉登录阶段遗留的读写 deadline：数据面是长连接，超时由调用方控制。
+	_ = tc.SetDeadline(time.Time{})
 	return tc, nil
 }
