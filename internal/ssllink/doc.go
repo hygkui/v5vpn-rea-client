@@ -27,6 +27,7 @@
 // flow (timesFlage 1/2), and the side-band control protocols
 // (QR=0x0D / fmauthplat=0x0F / radius=0x14).
 //
-// 全部字段小端。真实网关成功响应的字段布局来自反汇编（笔记 §4），
-// 尚无一手成功样本对照——mock 复放后如有出入，以真实行为为准修本包。
+// 全部字段小端。成功响应布局已用一手真实样本校准（2026-12-14 实测：
+// 首 u32=3 而非 0、路由 ip[16] 无 unknown u32、尾部 u32+32B SM9 random）；
+// 反汇编笔记 §4 的 ip[0x20]/unknown 是内存结构宽度/误读，以真实字节为准。
 package ssllink

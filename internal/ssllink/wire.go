@@ -4,7 +4,7 @@ package ssllink
 //
 // 依据：登录协议笔记 §2（构造函数 sub_1000ae70）、§4（解析 sub_1000a7f0），
 // 以及 §1.5 的真实网关空凭据探测（帧被接受、收到 [len][errcode] 响应）。
-// 所有多字节字段小端；字符串字段定宽（vip[16]、route ip[0x20]）。
+// 所有多字节字段小端；字符串字段定宽（vip[16]、route ip[16]，实测校准）。
 
 import (
 	"encoding/binary"
@@ -85,10 +85,13 @@ type Route struct {
 
 // LoginResponse 是 [len] 前缀响应体的解码结果。
 //
-// Errcode != 0 时只有 Errcode 与 ErrExtra 有值；成功路径的后续字段
-// （iplayer / Web 资源 / SM9 random）暂存 Trailing 原始字节，待 M2 解析。
+// 首 u32（Errcode）∈ {1,100,101} 时是官方客户端认定的错误/附加状态
+// （笔记 §4 sub_1000a7f0），只有 Errcode 与 ErrExtra 有值；其余值一律
+// 继续按成功布局解析——实测成功样本（2026-12-14，真实网关）首 u32 = 3，
+// 并非 0。成功路径的后续字段（iplayer / Web 资源 / SM9 random）暂存
+// Trailing 原始字节，待 M2 解析。
 type LoginResponse struct {
-	Errcode  uint32
+	Errcode  uint32 // 首 u32：1/100/101=错误/附加状态；其余（实测成功=3）按成功解析
 	ErrExtra uint32 // 错误体里 errcode 之后的 u32（实测样本：1 → 2）
 	MaskLen  int    // 1..32
 	VIP      net.IP
@@ -106,7 +109,9 @@ func DecodeLoginResponse(body []byte) (*LoginResponse, error) {
 	resp := &LoginResponse{}
 	resp.Errcode = binary.LittleEndian.Uint32(body[0:4])
 
-	if resp.Errcode != 0 {
+	// 官方客户端只把 1/100/101 当错误/附加状态（笔记 §4），其余值
+	// （实测成功样本首 u32=3）一律继续按成功布局解析。
+	if IsLoginErrorCode(resp.Errcode) {
 		if len(body) >= 8 {
 			resp.ErrExtra = binary.LittleEndian.Uint32(body[4:8])
 		}
@@ -132,25 +137,27 @@ func DecodeLoginResponse(body []byte) (*LoginResponse, error) {
 	routeCount := int(binary.LittleEndian.Uint32(body[0x18:0x1C]))
 	off := 0x1C
 	for i := 0; i < routeCount; i++ {
-		// 16B 标识 + ip[0x20] + prefixlen + unknown + nh_len + nexthop
-		const fixed = 16 + 0x20 + 4 + 4 + 4
+		// 实测成功样本（2026-12-14，真实网关）线上布局：16B 标识 + ip[16]
+		// + prefixlen + nh_len + nexthop。笔记 §4 反汇编猜的 ip[0x20] 与
+		// "unknown u32" 是内存结构宽度/误读，非线上字节——以真实网关为准。
+		const fixed = 16 + 16 + 4 + 4
 		if off+fixed > len(body) {
 			return nil, fmt.Errorf("ssllink: 路由 #%d 越界（剩余 %d 字节）", i, len(body)-off)
 		}
 		var rt Route
 		copy(rt.ID[:], body[off:off+16])
-		ipStr := cString(body[off+16 : off+16+0x20])
+		ipStr := cString(body[off+16 : off+32])
 		ip := net.ParseIP(ipStr)
 		if ip == nil {
 			return nil, fmt.Errorf("ssllink: 路由 #%d 非法地址 %q", i, ipStr)
 		}
 		rt.IP = ip
-		prefixLen := int(binary.LittleEndian.Uint32(body[off+16+0x20 : off+16+0x20+4]))
+		prefixLen := int(binary.LittleEndian.Uint32(body[off+32 : off+36]))
 		if prefixLen < 8 || prefixLen > 32 {
 			return nil, fmt.Errorf("ssllink: 路由 #%d 非法前缀长度 %d", i, prefixLen)
 		}
 		rt.PrefixLen = prefixLen
-		nhLen := int(binary.LittleEndian.Uint32(body[off+16+0x20+8 : off+16+0x20+12]))
+		nhLen := int(binary.LittleEndian.Uint32(body[off+36 : off+40]))
 		if nhLen < 0 || off+fixed+nhLen > len(body) {
 			return nil, fmt.Errorf("ssllink: 路由 #%d 非法 nexthop 长度 %d", i, nhLen)
 		}

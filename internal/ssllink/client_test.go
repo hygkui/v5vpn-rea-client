@@ -51,13 +51,20 @@ func startMockGateway(t *testing.T, reply func(body []byte) []byte) (addr string
 }
 
 func TestLoginRoundTripSuccess(t *testing.T) {
-	// mock 按 wire.go 的成功布局构造响应。
+	// mock 按实测线上布局构造成功响应（首 u32=3，路由 ip[16]+nexthop）。
 	mkReply := func(body []byte) []byte {
 		var b []byte
-		b = appendU32(b, 0)
+		b = appendU32(b, 3)
 		b = appendU32(b, 24)
 		b = appendFixed(b, "10.0.0.58", 16)
-		b = appendU32(b, 0)
+		b = appendU32(b, 1)
+		var id [16]byte
+		copy(id[:], "rt-1")
+		b = append(b, id[:]...)
+		b = appendFixed(b, "172.21.135.9", 16)
+		b = appendU32(b, 32)
+		b = appendU32(b, 12)
+		b = append(b, "172.21.135.9"...)
 		out := appendU32(nil, uint32(len(b)))
 		return append(out, b...)
 	}
@@ -70,6 +77,9 @@ func TestLoginRoundTripSuccess(t *testing.T) {
 	}
 	if !resp.VIP.Equal(net.ParseIP("10.0.0.58")) || resp.MaskLen != 24 {
 		t.Fatalf("resp = %v/%d", resp.VIP, resp.MaskLen)
+	}
+	if len(resp.Routes) != 1 || !resp.Routes[0].IP.Equal(net.ParseIP("172.21.135.9")) || resp.Routes[0].NextHop != "172.21.135.9" {
+		t.Fatalf("routes = %+v", resp.Routes)
 	}
 
 	// 客户端发出的帧应能被独立解码回请求语义。

@@ -113,7 +113,7 @@ func (c *Client) Login(ctx context.Context, username, password string) (*LoginRe
 	if err != nil {
 		return nil, err
 	}
-	if resp.Errcode != 0 {
+	if IsLoginErrorCode(resp.Errcode) {
 		return resp, &LoginError{Errcode: resp.Errcode, Extra: resp.ErrExtra}
 	}
 	return resp, nil
