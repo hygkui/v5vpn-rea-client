@@ -35,16 +35,16 @@ func mockPipe() (cli net.Conn, svr net.Conn) {
 	writeCh := make(chan []byte, 1)
 	ctx, cancel := context.WithCancel(context.Background())
 	return &pipeConn{
-			readCh:  readCh,
-			writeCh: writeCh,
-			closed:  ctx.Done(),
-			cancel:  cancel,
-		}, &pipeConn{
-			readCh:  writeCh,
-			writeCh: readCh,
-			closed:  ctx.Done(),
-			cancel:  cancel,
-		}
+		readCh:  readCh,
+		writeCh: writeCh,
+		closed:  ctx.Done(),
+		cancel:  cancel,
+	}, &pipeConn{
+		readCh:  writeCh,
+		writeCh: readCh,
+		closed:  ctx.Done(),
+		cancel:  cancel,
+	}
 }
 
 // Read 实现了 net.Conn 接口的 Read 方法
