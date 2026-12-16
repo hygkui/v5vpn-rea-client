@@ -10,7 +10,7 @@ package main
 // 当前能力（M1 范围）：
 //   - 登录帧往返：读取 cmd=5 登录帧，解码并按剧本回复
 //     [u32 len][errcode=1][extra=2]（-errcode 1，对齐真实网关空凭据行为）
-//     或合成成功体（-success，布局按笔记 §4，**无一手样本对照**）
+//     或合成成功体（-success，布局已用 2026-12-14 真实网关样本校准）
 //   - 成功后按官方流程应继续 GMSSL 握手——mock 暂不支持，连着不发
 //     数据（官方客户端会握手失败，这本身就是有效的 M2 验证信号）
 //
@@ -40,7 +40,7 @@ func main() {
 	addr := flag.String("addr", "127.0.0.1:8446", "监听地址（仅本机）")
 	errcode := flag.Int("errcode", 1, "登录响应 errcode（默认 1=认证失败）")
 	extra := flag.Uint("extra", 2, "错误响应附加 u32（对齐实测样本）")
-	success := flag.Bool("success", false, "回合成成功体（errcode=0，布局按笔记 §4）")
+	success := flag.Bool("success", false, "回合成成功体（首 u32=3，布局已用真实样本校准）")
 	vip := flag.String("vip", "10.0.0.58", "成功响应的虚拟 IP")
 	masklen := flag.Int("masklen", 24, "成功响应的掩码长度")
 	flag.Parse()
@@ -156,13 +156,17 @@ func errorBody(errcode, extra uint32) []byte {
 	return append(out, b...)
 }
 
-// successBody 构造合成成功体（笔记 §4 布局，无一手样本对照）。
+// successBody 构造合成成功体（布局已用 2026-12-14 真实网关样本校准：
+// 首 u32=3、尾部 u32+32B SM9 random）。route_count=0——路由线上布局由
+// internal/ssllink 单测覆盖；mock 主用途是观察官方客户端后续 GMSSL 握手。
 func successBody(vip string, masklen int) []byte {
 	var b []byte
-	b = leAppend(b, 0)
+	b = leAppend(b, 3) // 实测成功码（非 0；官方客户端只把 1/100/101 当错误）
 	b = leAppend(b, uint32(masklen))
 	b = appendFixed(b, vip, 16)
-	b = leAppend(b, 0) // route_count = 0
+	b = leAppend(b, 0)                 // route_count = 0
+	b = leAppend(b, 230)               // 笔记 §4 未知 u32（[0x10035300]），实测样本值
+	b = append(b, make([]byte, 32)...) // SM9 random，SM9 关闭故全零
 	out := leAppend(nil, uint32(len(b)))
 	return append(out, b...)
 }

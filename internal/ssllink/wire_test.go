@@ -5,8 +5,10 @@ package ssllink
 // 黄金样本 1：真实网关空凭据探测帧（笔记 §1.5，2026-10-29 实测，网关
 // 接受该帧并回复 errcode=1）。
 // 黄金样本 2：真实网关错误响应 08 00 00 00 | 01 00 00 00 | 02 00 00 00。
-// 成功响应布局来自反汇编（笔记 §4），尚无一手样本——测试构造的合成体
-// 只验证本解码器与笔记一致，不代表真实网关字节。
+// 成功布局已用一手真实样本校准（2026-12-14 实测：首 u32=3、路由 ip[16]
+// 无 unknown u32、尾部 u32+32B random）——见
+// TestDecodeLoginResponseRealSuccessStructure。合成测试 IP 用占位值，
+// 结构逐字段对齐实测字节。
 
 import (
 	"encoding/hex"
@@ -90,27 +92,29 @@ func TestDecodeLoginResponseGoldenError(t *testing.T) {
 	}
 }
 
-// TestDecodeLoginResponseSuccess 合成成功体（笔记 §4 布局）。
+// TestDecodeLoginResponseSuccess 成功体（实测线上布局，2026-12-14 真实网关样本校准）。
 func TestDecodeLoginResponseSuccess(t *testing.T) {
-	// errcode=0, masklen=24, vip="10.0.0.58", route_count=1
-	// route: 16B id + ip[0x20]="172.21.135.9" + prefix 32 + unknown 0
-	//        + nh_len 0
+	// 首 u32=3（实测成功码，非 0）, masklen=24, vip="10.0.0.58", route_count=1
+	// route: 16B id + ip[16]="172.21.135.9" + prefixlen 32 + nh_len 12 + nexthop
 	var b []byte
-	b = appendU32(b, 0)
+	b = appendU32(b, 3)
 	b = appendU32(b, 24)
 	b = appendFixed(b, "10.0.0.58", 16)
 	b = appendU32(b, 1)
 	var id [16]byte
 	copy(id[:], "rt-1")
 	b = append(b, id[:]...)
-	b = appendFixed(b, "172.21.135.9", 0x20)
+	b = appendFixed(b, "172.21.135.9", 16)
 	b = appendU32(b, 32)
-	b = appendU32(b, 0)
-	b = appendU32(b, 0)
+	b = appendU32(b, 12)
+	b = append(b, "172.21.135.9"...)
 
 	resp, err := DecodeLoginResponse(b)
 	if err != nil {
 		t.Fatalf("Decode: %v", err)
+	}
+	if resp.Errcode != 3 {
+		t.Fatalf("errcode=%d, want 3（实测成功码）", resp.Errcode)
 	}
 	if resp.MaskLen != 24 {
 		t.Fatalf("masklen=%d, want 24", resp.MaskLen)
@@ -125,11 +129,57 @@ func TestDecodeLoginResponseSuccess(t *testing.T) {
 	if string(rt.ID[:4]) != "rt-1" {
 		t.Fatalf("route id=% x", rt.ID)
 	}
-	if !rt.IP.Equal(net.ParseIP("172.21.135.9")) || rt.PrefixLen != 32 || rt.NextHop != "" {
+	if !rt.IP.Equal(net.ParseIP("172.21.135.9")) || rt.PrefixLen != 32 || rt.NextHop != "172.21.135.9" {
 		t.Fatalf("route = %v/%d nh=%q", rt.IP, rt.PrefixLen, rt.NextHop)
 	}
 	if len(resp.Trailing) != 0 {
 		t.Fatalf("trailing=% x", resp.Trailing)
+	}
+}
+
+// TestDecodeLoginResponseRealSuccessStructure 按 2026-12-14 真实网关成功
+// 样本的结构回归：首 u32=3、3 条 /32 主机路由（ip[16]、nexthop=自身）、
+// 尾部 u32 + 32B SM9 random（全零）。IP 用合成占位值，结构逐字段对齐实测。
+func TestDecodeLoginResponseRealSuccessStructure(t *testing.T) {
+	var b []byte
+	b = appendU32(b, 3) // 实测成功码
+	b = appendU32(b, 24)
+	b = appendFixed(b, "10.0.0.58", 16)
+	b = appendU32(b, 3)
+	for _, ip := range []string{"10.1.0.1", "10.1.0.2", "10.1.0.3"} {
+		var id [16]byte
+		copy(id[:], ip)
+		b = append(b, id[:]...)
+		b = appendFixed(b, ip, 16)
+		b = appendU32(b, 32)
+		b = appendU32(b, uint32(len(ip)))
+		b = append(b, ip...)
+	}
+	b = appendU32(b, 230)              // 笔记 §4 未知 u32（[0x10035300]），实测样本值
+	b = append(b, make([]byte, 32)...) // SM9 random，SM9 关闭故全零
+
+	resp, err := DecodeLoginResponse(b)
+	if err != nil {
+		t.Fatalf("Decode: %v", err)
+	}
+	if resp.Errcode != 3 || resp.MaskLen != 24 || !resp.VIP.Equal(net.ParseIP("10.0.0.58")) {
+		t.Fatalf("resp = %d/%d/%v", resp.Errcode, resp.MaskLen, resp.VIP)
+	}
+	if len(resp.Routes) != 3 {
+		t.Fatalf("routes=%d, want 3", len(resp.Routes))
+	}
+	for i, rt := range resp.Routes {
+		want := []string{"10.1.0.1", "10.1.0.2", "10.1.0.3"}[i]
+		if !rt.IP.Equal(net.ParseIP(want)) || rt.PrefixLen != 32 || rt.NextHop != want {
+			t.Fatalf("route #%d = %v/%d nh=%q, want %s/32 nh=%s", i, rt.IP, rt.PrefixLen, rt.NextHop, want, want)
+		}
+	}
+	// 尾部 36 字节（u32 230 + 32B random）进 Trailing，待 M2 解析。
+	if len(resp.Trailing) != 36 {
+		t.Fatalf("trailing=%d 字节, want 36", len(resp.Trailing))
+	}
+	if le32(resp.Trailing[:4]) != 230 {
+		t.Fatalf("trailing u32=%d, want 230", le32(resp.Trailing[:4]))
 	}
 }
 
@@ -178,14 +228,15 @@ func TestDecodeLoginResponseRejects(t *testing.T) {
 			return b
 		}()},
 		{"非法前缀长度", func() []byte {
-			b := appendU32(nil, 0)
+			b := appendU32(nil, 3)
 			b = appendU32(b, 24)
 			b = appendFixed(b, "10.0.0.58", 16)
 			b = appendU32(b, 1)
 			var id [16]byte
 			b = append(b, id[:]...)
-			b = appendFixed(b, "10.1.0.0", 0x20)
-			b = appendU32(b, 2)
+			b = appendFixed(b, "10.1.0.0", 16)
+			b = appendU32(b, 2) // prefixlen=2 < 8 → 非法
+			b = appendU32(b, 0) // nh_len=0（凑满 fixed，使越界检查先通过）
 			return b
 		}()},
 	}

@@ -56,6 +56,7 @@
 | 网关驱动的认证状态机 | `RESULT` 结果码按位分发因子，客户端不写死流程 | [`docs/auth-flow.md`](docs/auth-flow.md) |
 | 网页类资源（端口区间） | 本地 CONNECT 代理 + 系统 PAC | [`docs/web-proxy.md`](docs/web-proxy.md) |
 | IPsec（NC 资源） | WSL2 + strongSwan 数据面编排 | [`docs/ipsec.md`](docs/ipsec.md) |
+| SslLink（渔翁）命令行工具 | 登录 → 国密握手 → 虚拟网卡数据面；Windows / Linux 已打通，尚未接入界面 | [`docs/ssllink-probe.md`](docs/ssllink-probe.md) |
 
 ---
 

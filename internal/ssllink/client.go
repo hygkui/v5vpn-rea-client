@@ -53,12 +53,23 @@ func NewClient(cfg Config) *Client {
 	return &Client{cfg: cfg}
 }
 
-// Login 连接网关并完成一次登录往返。
+// Login 连接网关并完成一次登录往返，随后关闭连接。
 //
 // 凭据错误返回 *LoginError（IsAuthFailure / IsPasswordChangeRequired 可判别）；
-// 其余错误为传输或协议格式问题。成功时连接已被服务端保留用于后续 GMSSL
-// 升级——本阶段直接关闭（M2 实现握手后改为交还 net.Conn）。
+// 其余错误为传输或协议格式问题。需要在登录后升级 TLCP（M2）时用
+// LoginWithConn 取回保持打开的连接。
 func (c *Client) Login(ctx context.Context, username, password string) (*LoginResponse, error) {
+	resp, conn, err := c.LoginWithConn(ctx, username, password)
+	if conn != nil {
+		_ = conn.Close()
+	}
+	return resp, err
+}
+
+// LoginWithConn 完成登录往返并返回保持打开的连接，供 M2 在同一 socket 上
+// 升级 TLCP（UpgradeTLS）。成功时 conn 交还调用方处置；任何错误路径 conn
+// 均已关闭并返回 nil。
+func (c *Client) LoginWithConn(ctx context.Context, username, password string) (*LoginResponse, net.Conn, error) {
 	req := &LoginRequest{
 		Cmd:        CmdLogin,
 		LoginType:  c.cfg.LoginType,
@@ -69,16 +80,15 @@ func (c *Client) Login(ctx context.Context, username, password string) (*LoginRe
 	}
 	pkt, err := req.Encode()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 
 	addr := net.JoinHostPort(c.cfg.Host, fmt.Sprintf("%d", c.cfg.Port))
 	d := &net.Dialer{Timeout: c.cfg.DialTimeout}
 	conn, err := d.DialContext(ctx, "tcp", addr)
 	if err != nil {
-		return nil, fmt.Errorf("ssllink: 连接网关失败（官方码 0x1002）: %w", err)
+		return nil, nil, fmt.Errorf("ssllink: 连接网关失败（官方码 0x1002）: %w", err)
 	}
-	defer conn.Close()
 
 	// 读超时取 ReadTimeout 与 ctx 截止时间的较早者：ctx 取消必须能中断
 	// 阻塞中的 Read（TCP conn 不感知 ctx）。
@@ -90,31 +100,37 @@ func (c *Client) Login(ctx context.Context, username, password string) (*LoginRe
 
 	// 发整帧（官方 fm_sock_write_all，失败码 0x1003）。
 	if _, err := conn.Write(pkt); err != nil {
-		return nil, fmt.Errorf("ssllink: 发送登录帧失败（官方码 0x1003）: %w", err)
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("ssllink: 发送登录帧失败（官方码 0x1003）: %w", err)
 	}
 
 	// 读 4 字节长度前缀（失败码 0x1004）。
 	var lenBuf [4]byte
 	if _, err := io.ReadFull(conn, lenBuf[:]); err != nil {
-		return nil, fmt.Errorf("ssllink: 读响应长度失败（官方码 0x1004）: %w", err)
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("ssllink: 读响应长度失败（官方码 0x1004）: %w", err)
 	}
 	bodyLen := binary.LittleEndian.Uint32(lenBuf[:])
 	if bodyLen == 0 || bodyLen > 1<<20 {
-		return nil, fmt.Errorf("ssllink: 非法响应长度 %d（官方码 0x1004）", bodyLen)
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("ssllink: 非法响应长度 %d（官方码 0x1004）", bodyLen)
 	}
 
 	// 读满 body（失败码 0x1005）。
 	body := make([]byte, bodyLen)
 	if _, err := io.ReadFull(conn, body); err != nil {
-		return nil, fmt.Errorf("ssllink: 读响应体失败（官方码 0x1005）: %w", err)
+		_ = conn.Close()
+		return nil, nil, fmt.Errorf("ssllink: 读响应体失败（官方码 0x1005）: %w", err)
 	}
 
 	resp, err := DecodeLoginResponse(body)
 	if err != nil {
-		return nil, err
+		_ = conn.Close()
+		return nil, nil, err
 	}
-	if resp.Errcode != 0 {
-		return resp, &LoginError{Errcode: resp.Errcode, Extra: resp.ErrExtra}
+	if IsLoginErrorCode(resp.Errcode) {
+		_ = conn.Close()
+		return resp, nil, &LoginError{Errcode: resp.Errcode, Extra: resp.ErrExtra}
 	}
-	return resp, nil
+	return resp, conn, nil
 }

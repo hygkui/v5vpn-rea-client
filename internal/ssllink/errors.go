@@ -28,6 +28,14 @@ func (e *LoginError) Error() string {
 	return fmt.Sprintf("ssllink: 登录被网关拒绝，errcode=%d", e.Errcode)
 }
 
+// IsLoginErrorCode 报告登录响应首 u32 是否为官方客户端认定的错误/附加
+// 状态码。笔记 §4（sub_1000a7f0）：1=认证失败直接返回，100/101=置强制
+// 改密/二次交互标志；其余值官方客户端一律继续按成功布局解析——实测
+// 成功样本（2026-12-14，真实网关）首 u32=3，并非 0。
+func IsLoginErrorCode(code uint32) bool {
+	return code == 1 || code == 100 || code == 101
+}
+
 // IsAuthFailure 报告 err 是否为凭据类错误（errcode=1）。
 // 调用方据此提示「用户名或密码错误」而不是笼统的连接失败。
 func IsAuthFailure(err error) bool {
